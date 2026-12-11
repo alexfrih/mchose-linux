@@ -7,3 +7,4 @@ pub mod hidraw;
 pub mod log;
 pub mod preset;
 pub mod proto;
+pub mod v3;

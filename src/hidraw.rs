@@ -55,32 +55,50 @@ impl HidRaw {
 
     /// Interrupt IN: wait up to `timeout` for one input report.
     pub fn read_report(&self, timeout: std::time::Duration) -> io::Result<Vec<u8>> {
-        let mut pfd = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            let mut pfd = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = remain.as_millis().min(i32::MAX as u128) as i32;
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no input report"));
+            }
+            let mut buf = vec![0u8; 256];
+            let n = unsafe {
+                libc::read(
+                    self.file.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "no input report"));
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+            buf.truncate(n as usize);
+            return Ok(buf);
         }
-        if rc == 0 {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "no input report"));
-        }
-        let mut buf = vec![0u8; 256];
-        let n = unsafe {
-            libc::read(
-                self.file.as_raw_fd(),
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        buf.truncate(n as usize);
-        Ok(buf)
     }
 
     /// SET_REPORT(Feature). `buf[0]` must already hold the report ID.
@@ -167,10 +185,9 @@ pub fn has_config_collection(descriptor: &[u8]) -> bool {
     descriptor.windows(3).any(|w| w == [0x06, 0x01, 0xFF])
 }
 
-/// True when the descriptor declares any Feature report. The two protocol
-/// families split on this: L7-family mice configure through feature reports
-/// 0x11/0x12, while the G3 family declares only 64-byte interrupt IN/OUT
-/// reports and answers frames on those.
+/// True when the descriptor declares any Feature report. L7-family mice
+/// configure through feature reports 0x11/0x12, while G3 and V3 mice speak
+/// interrupt IN/OUT frames.
 pub fn has_feature_report(descriptor: &[u8]) -> bool {
     let mut i = 0;
     while i < descriptor.len() {
@@ -192,4 +209,79 @@ pub fn has_feature_report(descriptor: &[u8]) -> bool {
         i += 1 + size;
     }
     false
+}
+
+/// True when the descriptor declares a Global `Report ID` item with `report_id`.
+pub fn has_report_id(descriptor: &[u8], report_id: u8) -> bool {
+    let mut i = 0;
+    while i < descriptor.len() {
+        let b = descriptor[i];
+        if b == 0xFE {
+            let len = descriptor.get(i + 1).copied().unwrap_or(0) as usize;
+            i += 3 + len;
+            continue;
+        }
+        let size = match b & 0x03 {
+            3 => 4,
+            s => s as usize,
+        };
+        // Global item (type 01), tag 1000 (Report ID), 1-byte payload -> 0x85.
+        if b == 0x85 && descriptor.get(i + 1) == Some(&report_id) {
+            return true;
+        }
+        i += 1 + size;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Captured report descriptor from a real MCHOSE L7 Pro (5253:1020).
+    const L7_PRO_DESC: &[u8] = &[
+        0x06, 0x0b, 0xff, 0x0a, 0x04, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+        0x95, 0x3c, 0x85, 0x2a, 0x09, 0x60, 0x82, 0x02, 0x01, 0x09, 0x61, 0x92, 0x02, 0x01, 0x09,
+        0x62, 0xb2, 0x02, 0x01, 0x85, 0x2b, 0x09, 0x65, 0xb2, 0x02, 0x01, 0x17, 0x00, 0x00, 0x00,
+        0x80, 0x27, 0xff, 0xff, 0xff, 0x7f, 0x75, 0x20, 0x95, 0x04, 0x85, 0x2c, 0x19, 0x66, 0x29,
+        0x69, 0x81, 0x02, 0x85, 0x2d, 0x19, 0x8a, 0x29, 0x8d, 0x81, 0x02, 0x19, 0x8e, 0x29, 0x91,
+        0x91, 0x02, 0xc0, 0x06, 0x01, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x11, 0x19, 0x00, 0x29,
+        0xff, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x14, 0x09, 0x20, 0x91, 0x02, 0x09,
+        0x21, 0x81, 0x00, 0x09, 0x22, 0xb1, 0x02, 0x85, 0x12, 0x19, 0x00, 0x29, 0xff, 0x15, 0x00,
+        0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x40, 0x09, 0x23, 0x91, 0x02, 0x09, 0x24, 0x81, 0x00,
+        0x09, 0x25, 0xb1, 0x02, 0x85, 0x13, 0x19, 0x00, 0x29, 0xff, 0x15, 0x00, 0x26, 0xff, 0x00,
+        0x75, 0x08, 0x95, 0x14, 0x81, 0x00, 0x85, 0x14, 0x19, 0x00, 0x29, 0xff, 0x15, 0x00, 0x26,
+        0xff, 0x00, 0x75, 0x08, 0x95, 0x14, 0x09, 0x26, 0x91, 0x02, 0x09, 0x27, 0x81, 0x00, 0x09,
+        0x28, 0xb1, 0x02, 0xc0,
+    ];
+
+    #[test]
+    fn real_l7_pro_descriptor_classification() {
+        assert!(has_config_collection(L7_PRO_DESC));
+        assert!(has_feature_report(L7_PRO_DESC));
+        assert!(has_report_id(L7_PRO_DESC, 0x11));
+        assert!(has_report_id(L7_PRO_DESC, 0x12));
+        assert!(!has_report_id(L7_PRO_DESC, 0x4D));
+    }
+
+    #[test]
+    fn g3_and_v3_descriptor_classification() {
+        // Minimal G3 vendor collection: 0xFF01, 64B input + 64B output, no feature, no report ID.
+        let g3_desc = [
+            0x06, 0x01, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+            0x95, 0x40, 0x09, 0x02, 0x81, 0x02, 0x09, 0x03, 0x91, 0x02, 0xc0,
+        ];
+        assert!(has_config_collection(&g3_desc));
+        assert!(!has_feature_report(&g3_desc));
+        assert!(!has_report_id(&g3_desc, 0x4D));
+
+        // Minimal V3 vendor collection: 0xFF01, Report ID 0x4D, 63B input + 63B output.
+        let v3_desc = [
+            0x06, 0x01, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x4d, 0x15, 0x00, 0x26, 0xff, 0x00,
+            0x75, 0x08, 0x95, 0x3f, 0x09, 0x02, 0x81, 0x02, 0x09, 0x03, 0x91, 0x02, 0xc0,
+        ];
+        assert!(has_config_collection(&v3_desc));
+        assert!(!has_feature_report(&v3_desc));
+        assert!(has_report_id(&v3_desc, 0x4D));
+    }
 }

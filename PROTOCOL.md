@@ -281,3 +281,65 @@ not; the payload layout is the same.
 **The dongle runs its own firmware with its own version string layout** (see
 above), answers everything the mouse would, and reports the mouse's battery
 and link state, but not its live config.
+
+# The V3 family (M-frame, report ID `0x4D`)
+
+Newer MCHOSE mice under vendor `0x3837` (A7 V3, A7 V3 Pro, A7 V3 Pro+,
+A7 V3 Ultra+, K7 V2 Pro+, K7 V2 Ultra+, A5 V3 Pro, A5 V3 Ultra+, K5 Pro,
+K5 Ultra, R7 Ultra, V7, G3 V3) share the `0xFF01` vendor collection and
+wireless dongles (`3837:1014`, `3837:1016`, `3837:1018`) but do not accept L7
+feature reports `0x11`/`0x12`. M HUB drives them with 64-byte interrupt OUT/IN
+frames on report ID `0x4D` (`77`), recovered from `app-chunk.js`.
+
+Status: recovered from M HUB and covered by unit tests, not yet verified on
+physical V3 hardware.
+
+## Frame
+
+```
+byte 0        0x4D (report ID)
+byte 1        0x01 (protocol version)
+byte 2        flags (0x01 = XOR checksum present)
+byte 3        payload length N
+bytes 4..6    command ID, u16 little-endian
+byte 6        bizCode (0x00)
+byte 7        sequence (0x00)
+bytes 8..8+N  payload
+byte 8+N      XOR of bytes [2..8+N] when flags == 1
+```
+
+On Linux `hidraw`, input reports begin with report ID `0x4D` followed by the
+same header. Replies match on the 16-bit command ID; unsolicited push frames
+(`0x0600` for DPI stage, battery, or charging updates) are skipped. When a read
+returns `0xFF` as its first payload byte, M HUB retries up to 5 times after
+30 ms.
+
+## Commands
+
+| Cmd | Direction | Payload |
+|---|---|---|
+| `0x0900` | read | info: `vid:u16`, `pid:u16`, `maxConfigNum:u8`, `macroSaveType:u8`, `shareMacroDataSize:u16`, `macroUnitSize:u16`, `connectStatus:u8`, `chargeStatus:u8`, `batteryLevel:u8`, `gameMode:u8` |
+| `0x0901` | read | firmware version, request `[0]` (mouse) or `[1]` (dongle); reply is 2 bytes formatted as hex with leading zeroes stripped |
+| `0x0906` | write | switch profile: `[profileIndex]` (0 to 2) |
+| `0x0002` / `0x0102` | read / write | common config (9 bytes read, 19 bytes write with 10 trailing zero bytes) |
+| `0x0003` / `0x0103` | read / write | DPI table: read `[profile, dir]` (dir 0 = X, 1 = Y); write swaps bytes 2..5 from `[dpiSum, dpiIndex, dpiHasY]` to `[dpiHasY, dpiSum, dpiIndex]` |
+| `0x0104` | write | single DPI stage: `[profile, stage, dir, dpi:u16le]` |
+| `0x0009` / `0x0109` | read / write | 5-step LOD index (0 to 4 = 0.7 / 0.9 / 1.2 / 1.4 / 1.7 mm) on 50K Ultra models (`A7 V3 Ultra+`, `K7 V2 Ultra+`, `A5 V3 Ultra+(3955)`, `K5 Ultra`, `R7 Ultra`) |
+
+## Common config (`0x0002` / `0x0102`)
+
+| Byte | Field |
+|---|---|
+| `[0]` | `profileIndex` (0 to 2) |
+| `[1]` | high nibble = wired rate wire index, low nibble = active DPI stage |
+| `[2]` | high nibble = wireless rate wire index, low nibble = active DPI stage |
+| `[3]` | `sleep` timeout, minutes |
+| `[4]` | `sleepMode` bit 0: `1` disables sleep, `0` enables it |
+| `[5]` | `sensor`: bits `[1:0]` game mode (`0..2` = mode 1..3), bit 2 ripple, bit 3 angle snap, bit 4 motion sync, bits `[6:5]` LOD (non-50K models: `0/1/2` for 3-step or `1/2` for 2-step), bit 7 glass mode |
+| `[6]` | `rotateVal` (signed byte, angle / 4) |
+| `[7]` | `leftKeyDebounce`, ms |
+| `[8]` | `rightKeyDebounce`, ms |
+
+The wire report-rate nibble reserves index `1` for 250 Hz, which M HUB skips
+in its 8K list `[125, 500, 1000, 2000, 4000, 8000]`: decode as
+`raw > 1 ? raw - 1 : raw` and encode as `idx > 0 ? idx + 1 : idx`.

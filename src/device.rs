@@ -1,24 +1,37 @@
 //! Node discovery and probing.
 //!
-//! Two protocol families show up under the MCHOSE vendor IDs, split by the
-//! report descriptor: L7-family mice declare feature reports on the vendor
-//! collection, the G3 family declares only 64-byte interrupt IN/OUT reports.
+//! Three protocol families show up under the MCHOSE vendor IDs (0x5253 and
+//! 0x3837) on vendor collection 0xFF01:
+//! - L7: feature reports 0x11 / 0x12 with inverted payloads
+//! - G3: unnumbered 64-byte interrupt IN/OUT reports (`55 <cmd>` / `AA <cmd>`)
+//! - V3: 64-byte interrupt IN/OUT reports on report ID 0x4D with XOR checksum
 
 use crate::g3;
 use crate::hidraw::{self, HidRaw, Node};
 use crate::logln;
 use crate::proto;
+use crate::v3;
 use std::io;
 use std::path::Path;
 
-/// Vendor IDs we have seen this protocol family on: the L7 line and the
-/// newer ODM one (G3 V2 and friends, per the vendor's web driver).
+/// Vendor IDs we have seen MCHOSE mice use.
 pub const VENDORS: [u16; 2] = [0x5253, 0x3837];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Family {
     L7,
     G3,
+    V3,
+}
+
+impl Family {
+    pub fn label(self) -> &'static str {
+        match self {
+            Family::L7 => "L7",
+            Family::G3 => "G3",
+            Family::V3 => "V3",
+        }
+    }
 }
 
 /// An opened, probed mouse.
@@ -43,7 +56,7 @@ impl Mouse {
 }
 
 /// Nodes whose report descriptor has the vendor collection (usage page
-/// 0xFF01) this protocol speaks.
+/// 0xFF01) this tool speaks.
 pub fn candidates() -> io::Result<Vec<Node>> {
     let nodes = hidraw::nodes()?;
     Ok(nodes
@@ -52,51 +65,82 @@ pub fn candidates() -> io::Result<Vec<Node>> {
         .collect())
 }
 
-fn family_of(node: &Node) -> Family {
-    if hidraw::has_feature_report(&node.descriptor) {
+pub fn family_of(node: &Node) -> Family {
+    if v3::is_v3_device(node.vid, node.pid, &node.descriptor) {
+        Family::V3
+    } else if hidraw::has_feature_report(&node.descriptor) {
         Family::L7
     } else {
         Family::G3
     }
 }
 
-/// Protocol split as above. `Err` carries every per-node failure so a
-/// half-broken udev setup does not hide behind a bare "not found".
-pub fn open() -> io::Result<Mouse> {
-    let mut found = candidates()?;
-    if found.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no MCHOSE configuration interface found (vid 5253 or 3837, vendor collection 0xff01)",
-        ));
+fn is_preferred_wired(node: &Node) -> bool {
+    match family_of(node) {
+        Family::L7 => node.pid == 0x00b0,
+        Family::G3 => node.pid == 0x418c,
+        Family::V3 => !v3::is_dongle(node.pid),
     }
-    // Prefer the L7 2.4 GHz dongle and the wired G3 V2: the L7 mouse itself
-    // answers some reads with all 0xff through its own interface, and the G3
-    // dongle serves a stale config while the mouse is also on the cable.
-    found.sort_by_key(|n| n.pid != 0x00b0 && n.pid != 0x418c);
+}
+
+fn first_responsive<T>(
+    nodes: Vec<Node>,
+    mut probe: impl FnMut(&Node) -> io::Result<T>,
+) -> io::Result<T> {
     let mut failures = Vec::new();
-    for n in &found {
-        let dev = match HidRaw::open(&n.dev) {
-            Ok(d) => d,
-            Err(e) => {
-                failures.push(format!("{}: {e}", n.dev.display()));
-                continue;
-            }
-        };
-        match probe(&dev, family_of(n)) {
-            Ok(family) => return Ok(Mouse::new(dev, family, n)),
-            Err(e) => failures.push(format!("{}: {}", n.dev.display(), refused(&e))),
+    for node in nodes {
+        match probe(&node) {
+            Ok(device) => return Ok(device),
+            Err(error) => failures.push(format!("{}: {error}", node.dev.display())),
         }
     }
+    let detail = if failures.is_empty() {
+        "Connect the mouse by USB cable or its receiver.".to_string()
+    } else {
+        failures.join("; ")
+    };
     Err(io::Error::new(
         io::ErrorKind::NotConnected,
-        format!("found {} candidate(s), none answered: {}", found.len(), failures.join("; ")),
+        format!("No responding MCHOSE mouse. {detail}"),
     ))
 }
 
+/// EPIPE is the mouse stalling a feature report: it carries the vendor
+/// collection but speaks a different protocol.
+fn refused(node: &Node, error: io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(libc::EPIPE) => io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{} ({:04x}:{:04x}) is not supported: it refuses the L7-family protocol this tool speaks",
+                node.name, node.vid, node.pid
+            ),
+        ),
+        Some(libc::EACCES) => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "permission denied (install 70-mchose.rules)",
+        ),
+        _ => error,
+    }
+}
+
+/// Discover and probe the first responding mouse. Wired nodes are preferred
+/// ahead of dongles so an idle or caching receiver does not shadow a cabled
+/// mouse.
+pub fn open() -> io::Result<Mouse> {
+    let mut found = candidates()?;
+    found.sort_by_key(|n| !is_preferred_wired(n));
+    first_responsive(found, |node| {
+        let dev = HidRaw::open(&node.dev).map_err(|e| refused(node, e))?;
+        let family = family_of(node);
+        probe(&dev, family, node).map_err(|e| refused(node, e))?;
+        Ok(Mouse::new(dev, family, node))
+    })
+}
+
 /// An explicitly named node (`--device /dev/hidrawN`), probed the same way.
-/// When sysfs knows the node the descriptor picks the family; otherwise both
-/// probes run, L7 first since a G3 device refuses feature reports fast.
+/// When sysfs knows the node its descriptor and PID pick the first family to
+/// try; otherwise L7, V3 and G3 are tried in order.
 pub fn open_path(path: &Path) -> io::Result<Mouse> {
     let dev = HidRaw::open(path)?;
     let node = hidraw::nodes()?
@@ -109,44 +153,163 @@ pub fn open_path(path: &Path) -> io::Result<Mouse> {
             name: String::new(),
             descriptor: Vec::new(),
         });
-    let first = if node.descriptor.is_empty() {
-        Family::L7
+    let order = if node.descriptor.is_empty() && node.vid == 0 {
+        [Family::L7, Family::V3, Family::G3]
     } else {
-        family_of(&node)
+        match family_of(&node) {
+            Family::L7 => [Family::L7, Family::V3, Family::G3],
+            Family::V3 => [Family::V3, Family::L7, Family::G3],
+            Family::G3 => [Family::G3, Family::V3, Family::L7],
+        }
     };
-    let second = match first {
-        Family::L7 => Family::G3,
-        Family::G3 => Family::L7,
-    };
-    if probe(&dev, first).is_ok() {
-        return Ok(Mouse::new(dev, first, &node));
+    let mut last_err = None;
+    for family in order {
+        match probe(&dev, family, &node) {
+            Ok(_) => return Ok(Mouse::new(dev, family, &node)),
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => return Err(e),
+            Err(e) => last_err = Some(refused(&node, e)),
+        }
     }
-    probe(&dev, second)?;
-    Ok(Mouse::new(dev, second, &node))
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no response")))
 }
 
-/// The actual wire check for each family.
-fn probe(dev: &HidRaw, family: Family) -> io::Result<Family> {
+/// Wire check for each family.
+fn probe(dev: &HidRaw, family: Family, node: &Node) -> io::Result<Family> {
     match family {
         Family::L7 => {
             let id = proto::identity(dev)?;
+            if id.connect_mode == 1 && !id.connected {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "receiver has no active mouse",
+                ));
+            }
             logln!("device {:04x}:{:04x} answered (L7 family)", id.vid, id.pid);
         }
         Family::G3 => {
             g3::version(dev)?;
             logln!("device answered (G3 family)");
         }
+        Family::V3 => {
+            let info = v3::info(dev)?;
+            if v3::is_dongle(node.pid) && info.vid == 0 && info.pid == 0 && info.battery == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "receiver has no active mouse",
+                ));
+            }
+            logln!(
+                "device {:04x}:{:04x} answered (V3 family)",
+                info.vid,
+                info.pid
+            );
+        }
     }
     Ok(family)
 }
 
-/// Translate the raw hidraw error into why that node cannot be the one.
-/// The G3 family's vendor interface declares no feature reports, so every
-/// GET_REPORT stalls with EPIPE(32).
-fn refused(e: &io::Error) -> String {
-    match e.raw_os_error() {
-        Some(32) => "device refuses feature reports (unsupported model)".into(),
-        Some(13) => "permission denied (install 70-mchose.rules)".into(),
-        _ => e.to_string(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(path: &str) -> Node {
+        Node {
+            dev: path.into(),
+            vid: 0x5253,
+            pid: 0,
+            name: String::new(),
+            descriptor: vec![],
+        }
+    }
+
+    #[test]
+    fn idle_receiver_does_not_hide_wired_mouse() {
+        let mut attempts = Vec::new();
+        let selected = first_responsive(vec![node("receiver"), node("mouse")], |n| {
+            attempts.push(n.dev.clone());
+            if n.dev.to_str() == Some("receiver") {
+                Err(io::ErrorKind::NotConnected.into())
+            } else {
+                Ok(n.dev.clone())
+            }
+        })
+        .unwrap();
+        assert_eq!(selected.to_str(), Some("mouse"));
+        assert_eq!(attempts.len(), 2);
+    }
+
+    #[test]
+    fn stalled_request_names_the_unsupported_model() {
+        let g3 = Node {
+            dev: "g3".into(),
+            vid: 0x3837,
+            pid: 0x4245,
+            name: "YJX-CHIP MCHOSE G3 V2".into(),
+            descriptor: vec![],
+        };
+        let error = refused(&g3, io::Error::from_raw_os_error(libc::EPIPE));
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("MCHOSE G3 V2 (3837:4245) is not supported"));
+        let other = refused(&g3, io::ErrorKind::PermissionDenied.into());
+        assert_eq!(other.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn no_device_is_an_error_not_empty_success() {
+        assert!(first_responsive::<()>(vec![], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn inaccessible_device_does_not_hide_next_device() {
+        let selected = first_responsive(vec![node("denied"), node("ok")], |n| {
+            if n.dev.to_str() == Some("denied") {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(n.dev.clone())
+            }
+        })
+        .unwrap();
+        assert_eq!(selected.to_str(), Some("ok"));
+    }
+
+    #[test]
+    fn family_detection_splits_l7_g3_and_v3() {
+        let l7 = Node {
+            dev: "l7".into(),
+            vid: 0x5253,
+            pid: 0x1020,
+            name: "RealTek MCHOSE L7 Pro".into(),
+            descriptor: vec![0x06, 0x01, 0xff, 0x85, 0x11, 0xb1, 0x02],
+        };
+        assert_eq!(family_of(&l7), Family::L7);
+
+        let g3 = Node {
+            dev: "g3".into(),
+            vid: 0x3837,
+            pid: 0x4245,
+            name: "YJX-CHIP MCHOSE G3 V2".into(),
+            descriptor: vec![0x06, 0x01, 0xff, 0x81, 0x02, 0x91, 0x02],
+        };
+        assert_eq!(family_of(&g3), Family::G3);
+
+        // A7 V3 dongle (3837:1018) with empty descriptor still classifies as V3 via PID table.
+        let a7v3_dongle = Node {
+            dev: "a7v3".into(),
+            vid: 0x3837,
+            pid: 0x1018,
+            name: "MCHOSE MCHOSE A7 V3".into(),
+            descriptor: vec![0x06, 0x01, 0xff, 0x81, 0x02, 0x91, 0x02],
+        };
+        assert_eq!(family_of(&a7v3_dongle), Family::V3);
+
+        // Future V3 device with unknown PID classifies as V3 via Report ID 0x4D in descriptor.
+        let unknown_v3 = Node {
+            dev: "v3".into(),
+            vid: 0x3837,
+            pid: 0x9999,
+            name: "MCHOSE Future".into(),
+            descriptor: vec![0x06, 0x01, 0xff, 0x85, 0x4d, 0x81, 0x02, 0x91, 0x02],
+        };
+        assert_eq!(family_of(&unknown_v3), Family::V3);
     }
 }

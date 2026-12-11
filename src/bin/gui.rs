@@ -7,6 +7,7 @@ use mchose::hidraw::HidRaw;
 use mchose::logln;
 use mchose::preset::{self, Preset};
 use mchose::proto::{self, Config, DPI_STAGES};
+use mchose::v3;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 
@@ -27,12 +28,14 @@ const BAD: Color32 = Color32::from_rgb(0xE0, 0x62, 0x5A);
 
 // ------------------------------------------------------------------ worker
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Snapshot {
     present: bool,
-    /// G3-family mouse: different rate list and DPI bounds, no motion sync,
-    /// ripple or game mode.
-    g3: bool,
+    family: Family,
+    dpi_min: u16,
+    dpi_max: u16,
+    rates: &'static [u32],
+    lod_labels: &'static [&'static str],
     model: String,
     firmware: String,
     link: String,
@@ -51,6 +54,36 @@ struct Snapshot {
     game_mode: u8,
     /// Name of the preset the mouse currently matches, if any.
     preset: Option<String>,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            present: false,
+            family: Family::L7,
+            dpi_min: 50,
+            dpi_max: 26000,
+            rates: &RATES,
+            lod_labels: &["1 mm", "2 mm"],
+            model: String::new(),
+            firmware: String::new(),
+            link: String::new(),
+            online: false,
+            battery: 0,
+            charging: false,
+            dpi: [0; DPI_STAGES],
+            stage: 0,
+            rate: 0,
+            debounce: 0,
+            sleep: 0,
+            ripple: false,
+            angle_snap: false,
+            motion_sync: false,
+            lod: 0,
+            game_mode: 0,
+            preset: None,
+        }
+    }
 }
 
 enum Cmd {
@@ -129,6 +162,63 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context) {
                     }
                     read_g3(&m)
                 }
+                Family::V3 => {
+                    let spec = v3::model_spec(m.pid, &m.name);
+                    match &cmd {
+                        Cmd::Refresh => {}
+                        Cmd::Preset(name) => {
+                            let p = preset::get(name).ok_or_else(|| format!("no preset {name:?}"))?;
+                            backup_v3_once(&m)?;
+                            v3::apply_preset(&m, &p).map_err(str_err)?;
+                        }
+                        Cmd::Dpi(stage, value) => {
+                            let clamped = (*value).clamp(v3::DPI_MIN, spec.dpi_max);
+                            edit_v3_dpi(&m, |d| {
+                                if *stage < v3::DPI_STAGES {
+                                    d.dpi[*stage] = clamped;
+                                    d.dpi_y[*stage] = clamped;
+                                }
+                            })?;
+                        }
+                        Cmd::Stage(n) => {
+                            edit_v3_dpi(&m, |d| d.dpi_index = (*n).min(d.dpi_count - 1))?;
+                            let _ = v3::edit_common(&m, |c| c.dpi_index = *n);
+                        }
+                        Cmd::Rate(index) => {
+                            let idx = (*index).min(spec.rates.len() as u8 - 1);
+                            edit_v3_common(&m, |c| {
+                                c.usb_rate = idx;
+                                c.wireless_rate = idx;
+                            })?;
+                        }
+                        Cmd::Debounce(ms) => {
+                            let v = (*ms).min(30);
+                            edit_v3_common(&m, |c| {
+                                c.left_debounce_ms = v;
+                                c.right_debounce_ms = v;
+                            })?;
+                        }
+                        Cmd::Sleep(min) => {
+                            let v = (*min).min(60);
+                            edit_v3_common(&m, |c| c.set_sleep_minutes(v))?;
+                        }
+                        Cmd::Flags { lod: l, ripple, angle_snap, motion_sync } => {
+                            edit_v3_common(&m, |c| {
+                                c.set_perf_flags(*ripple, *angle_snap, *motion_sync);
+                                if spec.lod != v3::LodKind::FiveStep {
+                                    c.set_sensor_lod_index(spec.lod, *l);
+                                }
+                            })?;
+                            if spec.lod == v3::LodKind::FiveStep {
+                                v3::set_lod(&m, *l).map_err(str_err)?;
+                            }
+                        }
+                        Cmd::GameMode(mode) => {
+                            edit_v3_common(&m, |c| c.set_game_mode(*mode))?;
+                        }
+                    }
+                    read_v3(&m)
+                }
             }
         })();
         let msg = match result {
@@ -172,7 +262,11 @@ fn read_g3(m: &Mouse) -> Result<Snapshot, String> {
     let preset = preset::all().into_iter().find(|(_, p)| c.matches_preset(p)).map(|(n, _)| n);
     Ok(Snapshot {
         present: true,
-        g3: true,
+        family: Family::G3,
+        dpi_min: g3::DPI_MIN,
+        dpi_max: g3::DPI_MAX,
+        rates: &g3::RATES,
+        lod_labels: &["1 mm", "2 mm"],
         model: m.name.clone(),
         firmware: g3::version(&m.dev).unwrap_or_default(),
         link: if wired { "wired" } else { "2.4 GHz" }.into(),
@@ -189,6 +283,61 @@ fn read_g3(m: &Mouse) -> Result<Snapshot, String> {
         motion_sync: false,
         lod: if c.lod == 2 { 1 } else { 0 },
         game_mode: 0,
+        preset,
+    })
+}
+
+fn backup_v3_once(m: &Mouse) -> Result<(), String> {
+    if let Some(path) = v3::backup_once(m).map_err(str_err)? {
+        logln!("gui: saved the original V3 config to {}", path.display());
+    }
+    Ok(())
+}
+
+fn edit_v3_common<F: Fn(&mut v3::CommonConfig)>(m: &Mouse, change: F) -> Result<(), String> {
+    backup_v3_once(m)?;
+    v3::edit_common(m, change).map_err(str_err)?;
+    Ok(())
+}
+
+fn edit_v3_dpi<F: Fn(&mut v3::DpiConfig)>(m: &Mouse, change: F) -> Result<(), String> {
+    backup_v3_once(m)?;
+    v3::edit_dpi(m, change).map_err(str_err)?;
+    Ok(())
+}
+
+fn read_v3(m: &Mouse) -> Result<Snapshot, String> {
+    let spec = v3::model_spec(m.pid, &m.name);
+    let info = v3::info(&m.dev).map_err(str_err)?;
+    let full = v3::FullConfig::read(m).map_err(str_err)?;
+    let wired = !v3::is_dongle(m.pid);
+    let preset = preset::all()
+        .into_iter()
+        .find(|(_, p)| full.matches_preset(p, spec))
+        .map(|(n, _)| n);
+    Ok(Snapshot {
+        present: true,
+        family: Family::V3,
+        dpi_min: v3::DPI_MIN,
+        dpi_max: spec.dpi_max,
+        rates: spec.rates,
+        lod_labels: spec.lod_labels(),
+        model: m.name.clone(),
+        firmware: v3::version(&m.dev, 0).map(|v| format!("V{v}")).unwrap_or_default(),
+        link: if wired { "wired" } else { "2.4 GHz" }.into(),
+        online: wired || info.connect_status != 0 || info.battery > 0,
+        battery: info.battery,
+        charging: info.charging,
+        dpi: full.dpi.dpi,
+        stage: full.dpi.dpi_index,
+        rate: full.common.wireless_rate,
+        debounce: full.common.left_debounce_ms,
+        sleep: full.common.effective_sleep_min(),
+        ripple: full.common.ripple(),
+        angle_snap: full.common.angle_snap(),
+        motion_sync: full.common.motion_sync(),
+        lod: full.lod_index,
+        game_mode: full.common.game_mode(),
         preset,
     })
 }
@@ -235,7 +384,11 @@ fn read_l7(dev: &HidRaw, lod: u8) -> Result<Snapshot, String> {
     let preset = preset::all().into_iter().find(|(_, p)| *p == live).map(|(n, _)| n);
     Ok(Snapshot {
         present: true,
-        g3: false,
+        family: Family::L7,
+        dpi_min: 50,
+        dpi_max: 26000,
+        rates: &RATES,
+        lod_labels: &["1 mm", "2 mm"],
         model: model_name(id.pid),
         firmware: proto::version_string(dev).unwrap_or_default(),
         link: match id.connect_mode {
@@ -493,11 +646,7 @@ impl App {
 
             let stage = (self.state.stage as usize).min(DPI_STAGES - 1);
             let mut value = self.dragging_dpi.unwrap_or(self.state.dpi[stage]);
-            let range = if self.state.g3 {
-                g3::DPI_MIN..=g3::DPI_MAX
-            } else {
-                50..=26000
-            };
+            let range = self.state.dpi_min..=self.state.dpi_max;
             let response = ui.add(
                 egui::Slider::new(&mut value, range)
                     // Linear, every useful setting sits in the first tenth of
@@ -511,7 +660,8 @@ impl App {
             }
             if response.drag_stopped() || (response.changed() && !response.dragged()) {
                 self.dragging_dpi = None;
-                self.send(Cmd::Dpi(stage, (value - value % 50).max(50)));
+                let snapped = (value - value % 50).clamp(self.state.dpi_min, self.state.dpi_max);
+                self.send(Cmd::Dpi(stage, snapped));
             }
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{value}")).color(HOT).size(38.0));
@@ -525,8 +675,7 @@ impl App {
     }
 
     fn rate_section(&mut self, ui: &mut egui::Ui) {
-        // The G3 V2 is a 1 kHz-only part; the L7 family goes to 8 kHz.
-        let rates: &[u32] = if self.state.g3 { &g3::RATES } else { &RATES };
+        let rates = self.state.rates;
         section(ui, "Report rate");
         card(ui, |ui| {
             let width = share(ui, rates.len());
@@ -547,13 +696,18 @@ impl App {
     }
 
     fn rest(&mut self, ui: &mut egui::Ui) {
+        let is_g3 = self.state.family == Family::G3;
         section(ui, "Sensor");
         card(ui, |ui| {
             let mut lod = self.state.lod;
-            row(ui, "Lift-off", |ui| {
-                ui.spacing_mut().item_spacing.x = GAP;
-                for (i, label) in ["1 mm", "2 mm"].iter().enumerate().rev() {
-                    if chip(ui, label, lod as usize == i, 56.0).clicked() {
+            let labels = self.state.lod_labels;
+            let lod_width = if labels.len() > 3 { 48.0 } else { 56.0 };
+            let lod_row_label = if labels.len() > 3 { "Lift-off (mm)" } else { "Lift-off" };
+            row(ui, lod_row_label, |ui| {
+                ui.spacing_mut().item_spacing.x = if labels.len() > 3 { 5.0 } else { GAP };
+                for (i, label) in labels.iter().enumerate().rev() {
+                    let text = if labels.len() > 3 { label.trim_end_matches(" mm") } else { *label };
+                    if chip(ui, text, lod as usize == i, lod_width).clicked() {
                         lod = i as u8;
                     }
                 }
@@ -561,8 +715,8 @@ impl App {
             let mut motion = self.state.motion_sync;
             let mut ripple = self.state.ripple;
             let mut snap = self.state.angle_snap;
-            // Motion sync and ripple are L7-family features.
-            if !self.state.g3 {
+            // Motion sync and ripple are L7 and V3 features.
+            if !is_g3 {
                 row(ui, "Motion sync", |ui| dot(ui, &mut motion));
                 row(ui, "Ripple control", |ui| dot(ui, &mut ripple));
             }
@@ -575,8 +729,8 @@ impl App {
                 self.send(Cmd::Flags { lod, ripple, angle_snap: snap, motion_sync: motion });
             }
 
-            // Game mode is L7-family only.
-            if !self.state.g3 {
+            // Game mode is L7 and V3 only.
+            if !is_g3 {
                 let mut game = self.state.game_mode;
                 row(ui, "Game mode", |ui| {
                     ui.spacing_mut().item_spacing.x = GAP;
@@ -603,7 +757,7 @@ impl App {
 
             let mut sleep = self.state.sleep;
             let sleep_text = if sleep == 0 { "off".to_string() } else { format!("{sleep} min") };
-            let sleep_range = if self.state.g3 { 0..=100 } else { 0..=60 };
+            let sleep_range = if is_g3 { 0..=100 } else { 0..=60 };
             if slider_row(ui, "Sleep", &mut sleep, sleep_range, &sleep_text) {
                 self.send(Cmd::Sleep(sleep));
             }

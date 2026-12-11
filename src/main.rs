@@ -3,11 +3,12 @@
 //! There is no vendor Linux app and libratbag does not know these mice. The
 //! protocol was recovered from the M HUB web driver; PROTOCOL.md documents it.
 
-use mchose::device::{Family, Mouse};
+use mchose::device::{self, Family, Mouse};
 use mchose::g3;
-use mchose::hidraw::{self, HidRaw};
+use mchose::hidraw::HidRaw;
 use mchose::preset::{self, Preset};
 use mchose::proto::{self, Config, DPI_STAGES, RATES};
+use mchose::v3;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -90,8 +91,10 @@ fn run(args: &[String]) -> R {
     }
 
     let mouse = open_device(explicit.as_deref())?;
-    if mouse.family == Family::G3 {
-        return run_g3(&mouse, command, &args, raw_flag, stage_opt, list_opt);
+    match mouse.family {
+        Family::G3 => return run_g3(&mouse, command, &args, raw_flag, stage_opt, list_opt),
+        Family::V3 => return run_v3(&mouse, command, &args, raw_flag, stage_opt, list_opt),
+        Family::L7 => {}
     }
     let dev = &mouse.dev;
 
@@ -197,11 +200,7 @@ fn devices() -> R {
         return Ok(());
     }
     for n in found {
-        let family = if hidraw::has_feature_report(&n.descriptor) {
-            "L7"
-        } else {
-            "G3"
-        };
+        let family = device::family_of(&n).label();
         println!(
             "{}  {:04x}:{:04x}  {}  [{family}]",
             n.dev.display(),
@@ -705,16 +704,11 @@ fn g3_dpi_list(m: &Mouse, list: &str) -> R {
 }
 
 fn g3_stage(m: &Mouse, n: u8) -> R {
-    let c = g3_edit(m, |c| {
-        if n >= c.dpi_count {
-            c.dpi_index = c.dpi_count - 1;
-        } else {
-            c.dpi_index = n;
-        }
-    })?;
-    if n >= c.dpi_count {
-        return Err(format!("only stages 0-{} are enabled", c.dpi_count - 1));
+    let current = g3::Config::read(&m.dev).map_err(io)?;
+    if n >= current.dpi_count {
+        return Err(format!("only stages 0-{} are enabled", current.dpi_count - 1));
     }
+    let c = g3_edit(m, |c| c.dpi_index = n)?;
     println!("active stage {n} ({} dpi)", c.dpi[n as usize]);
     Ok(())
 }
@@ -807,7 +801,396 @@ fn g3_raw(m: &Mouse, args: &[String]) -> R {
         .map(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| format!("{v:?} is not a hex byte")))
         .collect::<Result<_, _>>()?;
     let (cmd, rest) = bytes.split_first().ok_or("raw <cmd> <hex bytes...>")?;
+    if rest.len() > g3::FRAME - 2 {
+        return Err(format!("payload too long ({} bytes, max {})", rest.len(), g3::FRAME - 2));
+    }
     match g3::request(&m.dev, *cmd, rest) {
+        Ok(reply) => println!("{}", proto::hex(&reply)),
+        Err(e) => return Err(format!("no matching reply ({e})")),
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------- v3 family
+//
+// Third wire protocol: 64-byte interrupt reports on report ID 0x4D with
+// 16-bit command IDs and an XOR checksum (A7 V3, A7 V3 Ultra+, K7 V2 Ultra+,
+// A5 V3, K5, R7 Ultra, V7, G3 V3).
+
+fn run_v3(
+    m: &Mouse,
+    command: &str,
+    args: &[String],
+    raw_flag: bool,
+    stage_opt: Option<String>,
+    list_opt: Option<String>,
+) -> R {
+    match command {
+        "info" => v3_info(m),
+        "show" => v3_show(m, raw_flag),
+        "dpi" => {
+            if let Some(list) = list_opt {
+                v3_dpi_list(m, &list)
+            } else {
+                let value: u16 = num(args.get(1), "dpi <value>")?;
+                let stage = match stage_opt {
+                    Some(s) => Some(s.parse::<u8>().map_err(|_| "--stage takes 0-5")?),
+                    None => None,
+                };
+                v3_dpi(m, value, stage)
+            }
+        }
+        "stage" => v3_stage(m, num(args.get(1), "stage <0-5>")?),
+        "rate" => v3_rate(m, num(args.get(1), "rate <hz>")?),
+        "debounce" => v3_debounce(m, num(args.get(1), "debounce <ms>")?),
+        "sleep" => v3_sleep(m, num(args.get(1), "sleep <minutes>")?),
+        "profile" => {
+            let p: u8 = num(args.get(1), "profile <0-2>")?;
+            if p > 2 {
+                return Err("profile takes 0, 1 or 2".into());
+            }
+            v3::set_profile(&m.dev, p).map_err(io)?;
+            println!("profile {p}");
+            Ok(())
+        }
+        "lod" => {
+            let spec = v3::model_spec(m.pid, &m.name);
+            let raw = args.get(1).ok_or("usage: mchose lod <mm>")?;
+            let index = spec.parse_lod(raw)?;
+            v3_backup_once(m)?;
+            v3::set_lod(m, index).map_err(io)?;
+            println!("lift-off distance {}", spec.lod_label(index));
+            Ok(())
+        }
+        "motion-sync" => {
+            let on = onoff(args.get(1))? == 1;
+            v3_edit_common(m, |c| {
+                let (r, a) = (c.ripple(), c.angle_snap());
+                c.set_perf_flags(r, a, on);
+            })?;
+            println!("motion sync {}", onoff_str(on));
+            Ok(())
+        }
+        "ripple" => {
+            let on = onoff(args.get(1))? == 1;
+            v3_edit_common(m, |c| {
+                let (a, ms) = (c.angle_snap(), c.motion_sync());
+                c.set_perf_flags(on, a, ms);
+            })?;
+            println!("ripple control {}", onoff_str(on));
+            Ok(())
+        }
+        "angle-snap" => {
+            let on = onoff(args.get(1))? == 1;
+            v3_edit_common(m, |c| {
+                let (r, ms) = (c.ripple(), c.motion_sync());
+                c.set_perf_flags(r, on, ms);
+            })?;
+            println!("angle snapping {}", onoff_str(on));
+            Ok(())
+        }
+        "game-mode" => {
+            let mode: u8 = num(args.get(1), "game-mode <1|2|3>")?;
+            if !(1..=3).contains(&mode) {
+                return Err("game-mode takes 1, 2 or 3".into());
+            }
+            v3_edit_common(m, |c| c.set_game_mode(mode))?;
+            println!("game mode {mode}");
+            Ok(())
+        }
+        "backup" => v3_backup(m, args.get(1).map(PathBuf::from)),
+        "restore" => v3_restore(m, args.get(1).ok_or("usage: mchose restore <file>")?),
+        "preset" => match args.get(1).map(String::as_str) {
+            None => v3_list_presets(m),
+            Some("save") => {
+                let name = args.get(2).ok_or("usage: mchose preset save <name>")?;
+                let now = v3_current_preset(m)?;
+                preset::save(name, &now).map_err(io)?;
+                println!("saved preset {name:?} to {}", preset::path().display());
+                Ok(())
+            }
+            Some(name) => v3_preset_apply(m, name),
+        },
+        "raw" => v3_raw(m, &args[1..]),
+        other => Err(format!("unknown command {other:?}, try --help")),
+    }
+}
+
+fn v3_backup_once(m: &Mouse) -> R {
+    if let Some(path) = v3::backup_once(m).map_err(io)? {
+        eprintln!("note: saved the config as it was to {}", path.display());
+    }
+    Ok(())
+}
+
+fn v3_edit_common<F: Fn(&mut v3::CommonConfig)>(m: &Mouse, change: F) -> Result<v3::CommonConfig, String> {
+    v3_backup_once(m)?;
+    v3::edit_common(m, change).map_err(io)
+}
+
+fn v3_edit_dpi<F: Fn(&mut v3::DpiConfig)>(m: &Mouse, change: F) -> Result<v3::DpiConfig, String> {
+    v3_backup_once(m)?;
+    v3::edit_dpi(m, change).map_err(io)
+}
+
+fn v3_info(m: &Mouse) -> R {
+    let info = v3::info(&m.dev).map_err(io)?;
+    let mouse_ver = v3::version(&m.dev, 0).ok();
+    let dongle_ver = if v3::is_dongle(m.pid) {
+        v3::version(&m.dev, 1).ok()
+    } else {
+        None
+    };
+    println!("device      {:04x}:{:04x}  {}", m.vid, m.pid, m.name);
+    match (mouse_ver, dongle_ver) {
+        (Some(mv), Some(dv)) => println!("firmware    V{mv} (receiver V{dv})"),
+        (Some(mv), None) => println!("firmware    V{mv}"),
+        (None, Some(dv)) => println!("firmware    receiver V{dv}"),
+        (None, None) => println!("firmware    unknown"),
+    }
+    if v3::is_dongle(m.pid) {
+        println!(
+            "link        2.4 GHz ({})",
+            if info.connect_status != 0 || info.battery > 0 { "online" } else { "offline" }
+        );
+    } else {
+        println!("link        wired");
+    }
+    println!(
+        "battery     {} %{}",
+        info.battery,
+        if info.charging { ", charging" } else { "" }
+    );
+    Ok(())
+}
+
+fn v3_show(m: &Mouse, raw_flag: bool) -> R {
+    let spec = v3::model_spec(m.pid, &m.name);
+    let full = v3::FullConfig::read(m).map_err(io)?;
+    let c = &full.common;
+    let d = &full.dpi;
+    let rate_str = |idx: u8| {
+        spec.rates
+            .get(idx as usize)
+            .map(|hz| format!("{hz} Hz"))
+            .unwrap_or_else(|| format!("index {idx}"))
+    };
+    println!("profile     {}", c.profile_index);
+    println!("stages      {} enabled", d.dpi_count);
+    for s in 0..v3::DPI_STAGES {
+        let mark = if s == d.dpi_index as usize { "*" } else { " " };
+        let axis = if d.has_y && d.dpi_y[s] != d.dpi[s] {
+            format!("  (Y {})", d.dpi_y[s])
+        } else {
+            String::new()
+        };
+        println!("  {mark} {s}       {} dpi{axis}", d.dpi[s]);
+    }
+    println!(
+        "rate        {} (wired), {} (wireless)",
+        rate_str(c.usb_rate),
+        rate_str(c.wireless_rate)
+    );
+    if c.left_debounce_ms == c.right_debounce_ms {
+        println!("debounce    {} ms", c.left_debounce_ms);
+    } else {
+        println!("debounce    {} ms (left), {} ms (right)", c.left_debounce_ms, c.right_debounce_ms);
+    }
+    println!(
+        "sleep       {}",
+        if c.effective_sleep_min() == 0 {
+            "off".to_string()
+        } else {
+            format!("{} min", c.effective_sleep_min())
+        }
+    );
+    println!("ripple      {}", onoff_str(c.ripple()));
+    println!("angle snap  {}", onoff_str(c.angle_snap()));
+    println!("motion sync {}", onoff_str(c.motion_sync()));
+    println!("game mode   {}", c.game_mode());
+    println!("lod         {}", spec.lod_label(full.lod_index));
+    println!("rotate      {}°", (c.rotate_val as i16) * 4);
+    println!("sensor      {:#04x}", c.sensor);
+    if raw_flag {
+        println!("\nraw config  {}", proto::hex(&full.to_bytes()));
+    }
+    Ok(())
+}
+
+fn v3_check_dpi(m: &Mouse, value: u16) -> R {
+    let spec = v3::model_spec(m.pid, &m.name);
+    if !(v3::DPI_MIN..=spec.dpi_max).contains(&value) {
+        return Err(format!(
+            "{value} dpi is outside the sensor range ({} to {})",
+            v3::DPI_MIN,
+            spec.dpi_max
+        ));
+    }
+    Ok(())
+}
+
+fn v3_dpi(m: &Mouse, value: u16, stage: Option<u8>) -> R {
+    v3_check_dpi(m, value)?;
+    let common = v3::CommonConfig::read(&m.dev).map_err(io)?;
+    let current = v3::DpiConfig::read(&m.dev, common.profile_index).map_err(io)?;
+    let target = stage.unwrap_or(current.dpi_index) as usize;
+    if target >= v3::DPI_STAGES {
+        return Err(format!("stage must be 0-{}", v3::DPI_STAGES - 1));
+    }
+    v3_edit_dpi(m, |d| {
+        d.dpi[target] = value;
+        d.dpi_y[target] = value;
+    })?;
+    println!("stage {target} set to {value} dpi");
+    Ok(())
+}
+
+fn v3_dpi_list(m: &Mouse, list: &str) -> R {
+    let values: Vec<u16> = list
+        .split(',')
+        .map(|v| v.trim().parse::<u16>().map_err(|_| format!("{v:?} is not a DPI value")))
+        .collect::<Result<_, _>>()?;
+    if values.len() != v3::DPI_STAGES {
+        return Err(format!("--list takes exactly {} comma-separated values", v3::DPI_STAGES));
+    }
+    for v in &values {
+        v3_check_dpi(m, *v)?;
+    }
+    v3_edit_dpi(m, |d| {
+        d.dpi.copy_from_slice(&values);
+        d.dpi_y.copy_from_slice(&values);
+        d.dpi_count = v3::DPI_STAGES as u8;
+    })?;
+    println!("stages set to {}", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "));
+    Ok(())
+}
+
+fn v3_stage(m: &Mouse, n: u8) -> R {
+    let common = v3::CommonConfig::read(&m.dev).map_err(io)?;
+    let current = v3::DpiConfig::read(&m.dev, common.profile_index).map_err(io)?;
+    if n >= current.dpi_count {
+        return Err(format!("only stages 0-{} are enabled", current.dpi_count - 1));
+    }
+    let d = v3_edit_dpi(m, |d| d.dpi_index = n)?;
+    let _ = v3::edit_common(m, |c| c.dpi_index = n);
+    println!("active stage {n} ({} dpi)", d.dpi[n as usize]);
+    Ok(())
+}
+
+fn v3_rate(m: &Mouse, hz: u32) -> R {
+    let spec = v3::model_spec(m.pid, &m.name);
+    let index = spec
+        .rates
+        .iter()
+        .position(|&r| r == hz)
+        .ok_or_else(|| {
+            let list = spec.rates.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
+            format!("rate must be one of {list}")
+        })? as u8;
+    v3_edit_common(m, |c| {
+        c.usb_rate = index;
+        c.wireless_rate = index;
+    })?;
+    println!("report rate {hz} Hz");
+    Ok(())
+}
+
+fn v3_debounce(m: &Mouse, ms: u8) -> R {
+    if ms > 30 {
+        return Err("debounce is 0 to 30 ms".into());
+    }
+    v3_edit_common(m, |c| {
+        c.left_debounce_ms = ms;
+        c.right_debounce_ms = ms;
+    })?;
+    println!("debounce {ms} ms");
+    Ok(())
+}
+
+fn v3_sleep(m: &Mouse, minutes: u8) -> R {
+    if minutes > 60 {
+        return Err("sleep is 0 to 60 minutes, 0 disables".into());
+    }
+    v3_edit_common(m, |c| c.set_sleep_minutes(minutes))?;
+    if minutes == 0 {
+        println!("sleep disabled");
+    } else {
+        println!("sleep after {minutes} min");
+    }
+    Ok(())
+}
+
+fn v3_backup(m: &Mouse, to: Option<PathBuf>) -> R {
+    let full = v3::FullConfig::read(m).map_err(io)?;
+    let path = to.unwrap_or_else(|| state_dir().join("config-v3.bin"));
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(io)?;
+    }
+    fs::write(&path, full.to_bytes()).map_err(io)?;
+    println!("saved {}", path.display());
+    Ok(())
+}
+
+fn v3_restore(m: &Mouse, from: &str) -> R {
+    let raw = fs::read(from).map_err(io)?;
+    v3::restore(m, &raw).map_err(io)?;
+    println!("restored from {from}");
+    Ok(())
+}
+
+fn v3_current_preset(m: &Mouse) -> Result<Preset, String> {
+    let spec = v3::model_spec(m.pid, &m.name);
+    let full = v3::FullConfig::read(m).map_err(io)?;
+    let stage = full.dpi.dpi_index.min(v3::DPI_STAGES as u8 - 1);
+    let lod = if full.lod_index <= spec.preset_lod_index(0) { 0 } else { 1 };
+    Ok(Preset {
+        stage,
+        dpi: full.dpi.dpi[stage as usize],
+        rate_hz: spec.rates.get(full.common.wireless_rate as usize).copied().unwrap_or(0),
+        lod,
+        motion_sync: full.common.motion_sync(),
+        ripple: full.common.ripple(),
+        angle_snap: full.common.angle_snap(),
+        debounce_ms: full.common.left_debounce_ms,
+        sleep_min: full.common.effective_sleep_min(),
+        game_mode: full.common.game_mode(),
+    })
+}
+
+fn v3_preset_apply(m: &Mouse, name: &str) -> R {
+    let p = preset::get(name).ok_or_else(|| format!("no preset {name:?}. Try: mchose preset"))?;
+    v3_check_dpi(m, p.dpi)?;
+    v3_backup_once(m)?;
+    v3::apply_preset(m, &p).map_err(io)?;
+    println!("{name}");
+    describe(&p, "  ");
+    Ok(())
+}
+
+fn v3_list_presets(m: &Mouse) -> R {
+    let spec = v3::model_spec(m.pid, &m.name);
+    let now = v3::FullConfig::read(m).map_err(io)?;
+    for (name, p) in preset::all() {
+        let live = now.matches_preset(&p, spec);
+        println!("{} {name}", if live { "*" } else { " " });
+        describe(&p, "    ");
+        println!();
+    }
+    Ok(())
+}
+
+fn v3_raw(m: &Mouse, args: &[String]) -> R {
+    let cmd_str = args.first().ok_or("raw <u16-hex-cmd> [hex bytes...]")?;
+    let cmd = u16::from_str_radix(cmd_str.trim_start_matches("0x"), 16)
+        .map_err(|_| format!("{cmd_str:?} is not a 16-bit hex command"))?;
+    let data: Vec<u8> = args[1..]
+        .iter()
+        .map(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| format!("{v:?} is not a hex byte")))
+        .collect::<Result<_, _>>()?;
+    if data.len() > v3::FRAME - 9 {
+        return Err(format!("payload too long ({} bytes, max {})", data.len(), v3::FRAME - 9));
+    }
+    match v3::request(&m.dev, cmd, &data) {
         Ok(reply) => println!("{}", proto::hex(&reply)),
         Err(e) => return Err(format!("no matching reply ({e})")),
     }

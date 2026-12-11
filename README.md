@@ -42,20 +42,25 @@ if yours does not, open an issue with the output of `mchose devices` and
 `mchose log`.
 
 **The G3 family** (G3 V2 `3837:418c` / `3837:4245` dongle, G3 V2 Pro, G3 A,
-A7e) speaks a second protocol — 64-byte frames on the interrupt pipes instead
-of feature reports. The CLI detects the family from the report descriptor and
-handles both; `mchose devices` labels each node `[L7]` or `[G3]`. G3-family
-support covers info, show, dpi, stage, rate (125/250/500/1000), debounce,
-sleep, lod, angle-snap (the vendor UI's "line correction"), backup/restore,
-presets and raw; profiles, game mode, motion sync and ripple are L7-family
-features and are refused with a clear error in the CLI and hidden in the GUI,
-which speaks both protocols.
+A7e) speaks a second protocol: 64-byte frames on the interrupt pipes instead
+of feature reports. G3-family support covers info, show, dpi, stage, rate
+(125/250/500/1000), debounce, sleep, lod, angle-snap (the vendor UI's "line
+correction"), backup/restore, presets and raw; profiles, game mode, motion sync
+and ripple are refused with a clear error in the CLI and hidden in the GUI.
 
 G3-family support was developed and verified on a **MCHOSE G3 V2** (wired
-firmware 2.3.5, dongle 2.7.3). When the mouse and its dongle are both
-plugged in, the wired node is the one to trust — the dongle keeps a private
-config cache and writes to it do not reach the mouse, so the tool refuses
-them and points at the wired node.
+firmware 2.3.5, dongle 2.7.3). When the mouse and its dongle are both plugged
+in, the wired node is the one to trust: the dongle keeps a private config cache
+and writes to it do not reach the mouse, so the tool refuses them and points at
+the wired node.
+
+**The V3 family** (**A7 V3**, **A7 V3 Pro**, **A7 V3 Pro+**, **A7 V3 Ultra+**,
+**K7 V2 Pro+**, **K7 V2 Ultra+**, **A5 V3 Pro**, **A5 V3 Ultra+**, **K5 Pro**,
+**K5 Ultra**, **R7 Ultra**, **V7**, **G3 V3**; shared dongles `3837:1014`,
+`3837:1016`, `3837:1018`) speaks a third protocol: 64-byte interrupt frames on
+report ID `0x4D` with an XOR checksum. Support was recovered from M HUB and
+unit-tested (not yet verified on physical V3 hardware). `mchose devices` labels
+each node `[L7]`, `[G3]`, or `[V3]`, and both the CLI and GUI handle all three.
 
 ## Install
 
@@ -133,14 +138,14 @@ The mouse's third USB interface carries two vendor HID collections, `0xFF01` and
 `0x12` (64 bytes), with the whole payload inverted `^ 0xFF`, padding included.
 There is no checksum.
 
-The G3 family is different: its vendor collection declares no feature reports
-at all, only a 64-byte input and output report, and every exchange is one
-frame `55 <cmd> <args>` answered by `AA <cmd> <payload>` on the interrupt
-pipes. The tool picks the family by walking the report descriptor: a Feature
-item means L7, none means G3.
+The G3 family declares no feature reports at all, only a 64-byte input and
+output report, and exchanges `55 <cmd> <args>` / `AA <cmd> <payload>` frames on
+the interrupt pipes. The V3 family uses 64-byte interrupt frames on report ID
+`0x4D` with 16-bit command IDs and an XOR checksum. The tool picks the family
+from the report descriptor and vendor/product IDs.
 
-`PROTOCOL.md` has both protocols: the frame formats, the command tables, the
-config blocks field by field, and the things the vendor's own code does not
+`PROTOCOL.md` has all three protocols: the frame formats, the command tables,
+the config blocks field by field, and the things the vendor's own code does not
 say and the hardware does.
 
 `protocol/` holds the two scripts that recover it: `fetch.sh` downloads the M HUB
