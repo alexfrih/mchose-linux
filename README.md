@@ -200,3 +200,10 @@ MIT. See `LICENSE`.
 
 MCHOSE, M HUB and the model names are trademarks of their respective owner and
 are used here only to say which hardware this software talks to.
+
+## How we fix
+
+**Root-cause fix, never a band-aid or a hack.** Before proposing a fix, and again before calling it done: name the
+cause in one sentence, check that the fix holds for every user, machine and vendor (no special-casing, nothing
+hardcoded for one case), and add the test that fails without it. A stopgap is allowed only when production is down:
+say it is one, and replace it in the same piece of work.
