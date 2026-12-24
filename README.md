@@ -37,9 +37,11 @@ plus the collection rather than a hard-coded model list. That covers, at least:
 **A7 V2** · **K7 Ultra** · **AX5** · **A5**
 
 Developed and verified on an **MCHOSE L7 Pro** (`5253:1020`, 8 kHz dongle,
-26000 DPI, firmware 5.12.2.1). Other models use the same frame and should work;
-if yours does not, open an issue with the output of `mchose devices` and
-`mchose log`.
+26000 DPI, firmware 5.12.2.1) and an **MCHOSE K7 Ultra** (`5253:1020` 8 kHz
+dongle / internal `3837:4150`, 42000 DPI, 0.7/1/2 mm LOD, firmware 5.28.5.0 /
+receiver 5.7.6.0) with **MCHOSE MagDock** (`3837:1012`, firmware 0004). Other
+models use the same frame and should work; if yours does not, open an issue
+with the output of `mchose devices` and `mchose log`.
 
 **The G3 family** (G3 V2 `3837:418c` / `3837:4245` dongle, G3 V2 Pro, G3 A,
 A7e) speaks a second protocol: 64-byte frames on the interrupt pipes instead
@@ -75,24 +77,43 @@ and installs a udev rule (one `sudo`). The rule is what makes the mouse's hidraw
 node readable by your user. Without it nothing works, and the M HUB web page
 fails silently too, which is worth knowing on its own.
 
-Rust and `cargo` are the only build requirements. At runtime the CLI depends on
-`libc` and nothing else: no `hidapi`, no `libusb`, no daemon, no root.
+Rust and `cargo` are the only build requirements. At runtime the CLI has no C
+dependencies beyond `libc`: no `hidapi`, no `libusb`, no daemon, no root.
 
 ## Use
 
 ```sh
-mchose info                    # model, firmware, battery, link
-mchose show                    # DPI stages, report rate, debounce, sleep
-mchose dpi 1600                # set the active stage
+mchose info                    # model, firmware, battery, link, dock
+mchose show                    # DPI stages, rate, sensor, buttons, sleep
+mchose dpi 1600                # set the active stage (up to model max)
+mchose dpi 1600 --y 1200       # independent X/Y DPI
+mchose dpi --count 4           # enabled DPI stage count (1-6)
 mchose dpi --list 400,800,1600,3200,6400,26000
+mchose dpi reset               # restore factory DPI ladder
 mchose stage 2                 # switch the active stage
 mchose rate 8000               # 125 500 1000 2000 4000 8000
-mchose lod 1                   # lift-off distance in mm
+mchose lod 0.7                 # lift-off distance (0.7/1/2 mm on 42K models)
 mchose motion-sync on
+mchose ripple off
+mchose angle-snap off
+mchose game-mode 2             # 1 performance, 2 esports, 3 extreme
+mchose rotate -5               # sensor rotation (-30..30 deg)
 mchose debounce 3
 mchose sleep 0                 # 0 disables sleep
+mchose button                  # show button mappings
+mchose button set back key:Ctrl+C
+mchose button reset all
+mchose macro create reload --mode once tap:R delay:50 tap:Q
+mchose macro bind forward reload
+mchose light                   # MagDock / wired dock RGB status
+mchose light mode static
+mchose light color '#783ECD'
+mchose profile                 # list onboard slots & local JSON profiles
+mchose profile save mine
+mchose profile load mine --slot 1
 mchose backup                  # save the config block
 mchose restore <file>
+mchose factory-reset --yes
 mchose log                     # every frame sent and received
 ```
 

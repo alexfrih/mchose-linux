@@ -80,29 +80,34 @@ pub fn get(name: &str) -> Option<Preset> {
     all().get(&name.to_lowercase()).copied()
 }
 
-/// Apply the whole preset. The block-borne settings go in one write; rate,
-/// flags and game mode have their own commands and cannot be folded in.
+/// Apply the whole preset. The block-borne settings go in one write; rate
+/// and sensor settings have their own commands and cannot be folded in.
 pub fn apply(dev: &HidRaw, p: &Preset) -> io::Result<()> {
     logln!("preset: applying {p:?}");
     let stage = (p.stage as usize).min(DPI_STAGES - 1);
 
-    // Everything the config block carries goes in a single write, then the
-    // three settings that have their own commands. One read, one block write,
-    // one confirm: applying a preset used to take fifteen exchanges and choke
-    // the mouse.
     let mut c = Config::read(dev)?;
     c.set_dpi(stage, p.dpi);
     c.set_dpi_stage(stage as u8);
     c.set_debounce_ms(p.debounce_ms);
     c.set_sleep_minutes(p.sleep_min);
     c.write(dev)?;
-    let after = proto::confirm(dev, &c)?;
+    let _after = proto::confirm(dev, &c)?;
 
     if let Some(index) = proto::rate_index(p.rate_hz) {
         proto::set_report_rate(dev, index, index)?;
     }
-    proto::set_flags_from(dev, &after, p.lod, p.ripple, p.angle_snap, p.motion_sync)?;
-    proto::set_game_mode(dev, p.game_mode)?;
+    // Preset lod 0/1 maps to wire 1 (1 mm) / 2 (2 mm) across both 2-step and 3-step models.
+    let lod_wire = if p.lod == 0 { 1 } else { 2 };
+    proto::set_sensor_settings(
+        dev,
+        lod_wire,
+        Some(p.ripple),
+        Some(p.angle_snap),
+        Some(p.motion_sync),
+        Some(p.game_mode),
+        None,
+    )?;
     Ok(())
 }
 
@@ -111,17 +116,18 @@ pub fn current(dev: &HidRaw) -> io::Result<Preset> {
     let c = Config::read(dev)?;
     let (ripple, angle_snap, motion_sync) = c.perf_flags();
     let stage = c.wireless_dpi_stage().min(DPI_STAGES as u8 - 1);
+    let lod = if c.lod_wire() == 2 { 1 } else { 0 };
     Ok(Preset {
         stage,
         dpi: c.dpi(stage as usize),
         rate_hz: proto::rate_hz(c.wireless_rate_index()).unwrap_or(0),
-        lod: crate::proto::stored_lod(),
+        lod,
         motion_sync,
         ripple,
         angle_snap,
         debounce_ms: c.debounce_ms(),
         sleep_min: c.sleep_minutes(),
-        game_mode: proto::basics(dev).map(|b| b.3).unwrap_or(0),
+        game_mode: c.sensor_game_mode(),
     })
 }
 

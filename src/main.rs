@@ -3,11 +3,14 @@
 //! There is no vendor Linux app and libratbag does not know these mice. The
 //! protocol was recovered from the M HUB web driver; PROTOCOL.md documents it.
 
+use mchose::buttons::{self, ButtonBinding, ButtonSlot, Macro, MacroMode, MacroStep};
 use mchose::device::{self, Family, Mouse};
+use mchose::dock::{self, DockDirection, DockMode, MagDock};
 use mchose::g3;
 use mchose::hidraw::HidRaw;
 use mchose::preset::{self, Preset};
-use mchose::proto::{self, Config, DPI_STAGES, RATES};
+use mchose::profile;
+use mchose::proto::{self, Config, L7ModelSpec, DPI_STAGES, RATES};
 use mchose::v3;
 use std::fs;
 use std::path::PathBuf;
@@ -16,27 +19,56 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 mchose - configure MCHOSE mice on Linux
 
-  mchose info                    device, firmware, battery, link
-  mchose show [--raw]            DPI stages, report rate, debounce, sleep
-  mchose devices                 hidraw nodes that speak this protocol
+  mchose info                    device, firmware, battery, link, dock
+  mchose show [--raw]            DPI stages, rate, sensor, buttons, sleep
+  mchose devices                 hidraw nodes (mice and MagDock)
 
-  mchose dpi <value>             set the active DPI stage
-  mchose dpi <value> --stage N   set stage N (0-5)
+  mchose dpi <value>             set the active DPI stage (up to model max)
+  mchose dpi <x> --y <y>         set independent X and Y DPI
+  mchose dpi <val> --stage N     set stage N (0-5)
+  mchose dpi --count <1-6>       set how many DPI stages are enabled
   mchose dpi --list a,b,c,d,e,f  set all six stages at once
+  mchose dpi reset               restore factory DPI ladder
   mchose stage <0-5>             switch the active stage
-  mchose rate <hz>               125 500 1000 2000 4000 8000 (G3 family: 125 250 500 1000)
-  mchose debounce <ms>
-  mchose sleep <minutes>         0 disables
-  mchose profile <0-2>
+  mchose rate <hz>               125 500 1000 2000 4000 8000 (G3: 125-1000)
+  mchose debounce <ms>           key debounce (0-30 ms)
+  mchose sleep <minutes>         0 disables sleep
 
-  mchose lod <mm>                lift-off distance, 1 or 2
+  mchose lod <0.7|1|2>           lift-off distance (0.7 mm on 42K models)
   mchose motion-sync <on|off>
   mchose ripple <on|off>
   mchose angle-snap <on|off>
-  mchose game-mode <1|2|3>
+  mchose game-mode <1|2|3>       1 performance, 2 esports, 3 extreme
+  mchose rotate <-30..30|reset>  sensor angle rotation in degrees
+
+  mchose button                  show current button bindings
+  mchose button set <slot> <act> remap left|mid|right|forward|back
+  mchose button reset [slot|all] restore one or all buttons
+
+  mchose macro list|show|create|delete|export|import|bind
+
+  mchose light [show]            show MagDock / wired dock RGB state
+  mchose light on|off            toggle dock lighting
+  mchose light mode <name>       static|breath|twinkle|cycle|flow (or mouse modes)
+  mchose light color <#RRGGBB>   set RGB color
+  mchose light brightness <n>    1-5 (MagDock) or 0-100 (wired dock)
+  mchose light speed <n>         1-5 (MagDock) or 0-2 (wired dock)
+  mchose light direction <cw|ccw>
+  mchose light reset             reset dock lighting
+
+  mchose profile                 list the 3 onboard slots and local profiles
+  mchose profile <0-2>           switch the active onboard slot
+  mchose profile rename <0-2> <name>
+  mchose profile save <name>     save current mouse config locally (JSON)
+  mchose profile load <name> [--slot 0-2]
+  mchose profile delete <name>
+  mchose profile export <name> <file>
+  mchose profile import <file>
 
   mchose backup [file]           save the config block
   mchose restore <file>          write a saved config block back
+  mchose factory-reset --yes [--dock]
+
   mchose preset                  list the presets, mark the one in effect
   mchose preset cs               competitive Counter-Strike
   mchose preset desk             a day at the desk
@@ -46,10 +78,7 @@ mchose - configure MCHOSE mice on Linux
   mchose raw <11|12> <hex...>    send one frame, print the reply
 
 Options: --device /dev/hidrawN   skip autodetection
-
-Lift-off is the one setting the mouse never reports back, so the last value
-written is kept in ~/.local/state/mchose/. Everything else is read from the
-mouse itself.
+         --dock / --mouse        pick lighting target when both exist
 ";
 
 fn main() -> ExitCode {
@@ -69,8 +98,15 @@ fn run(args: &[String]) -> R {
     let mut args: Vec<String> = args.to_vec();
     let explicit = take_option(&mut args, "--device");
     let raw_flag = take_flag(&mut args, "--raw");
+    let yes_flag = take_flag(&mut args, "--yes");
+    let dock_flag = take_flag(&mut args, "--dock");
+    let mouse_flag = take_flag(&mut args, "--mouse");
     let stage_opt = take_option(&mut args, "--stage");
+    let slot_opt = take_option(&mut args, "--slot");
+    let y_opt = take_option(&mut args, "--y");
+    let count_opt = take_option(&mut args, "--count");
     let list_opt = take_option(&mut args, "--list");
+    let mode_opt = take_option(&mut args, "--mode");
 
     let command = args.first().map(String::as_str).unwrap_or("info");
     if matches!(command, "-h" | "--help" | "help") {
@@ -89,6 +125,23 @@ fn run(args: &[String]) -> R {
         }
         return Ok(());
     }
+    // Commands that can run against MagDock alone when no mouse flag is set.
+    if command == "light" && !mouse_flag {
+        if let Ok(dock) = MagDock::open() {
+            return run_magdock_light(&dock, &args[1..]);
+        }
+        if dock_flag {
+            return Err("no MCHOSE MagDock found".into());
+        }
+    }
+    if command == "macro" {
+        if matches!(
+            args.get(1).map(String::as_str),
+            Some("list" | "show" | "create" | "delete" | "export" | "import")
+        ) {
+            return run_macro_offline(&args[1..], mode_opt.as_deref());
+        }
+    }
 
     let mouse = open_device(explicit.as_deref())?;
     match mouse.family {
@@ -97,73 +150,114 @@ fn run(args: &[String]) -> R {
         Family::L7 => {}
     }
     let dev = &mouse.dev;
+    let id = proto::identity(dev).map_err(io)?;
+    let spec = proto::model_spec(id.pid, &mouse.name);
 
     match command {
-        "info" => info(dev),
-        "show" => show(dev, raw_flag),
+        "info" => info(&mouse, &id, spec),
+        "show" => show(dev, spec, raw_flag),
         "dpi" => {
-            if let Some(list) = list_opt {
-                dpi_list(dev, &list)
+            if args.get(1).map(String::as_str) == Some("reset") {
+                dpi_reset(dev, spec)
+            } else if let Some(list) = list_opt {
+                dpi_list(dev, spec, &list)
+            } else if let Some(count_str) = count_opt {
+                let count: u8 = count_str
+                    .parse()
+                    .map_err(|_| "--count takes 1-6")?;
+                dpi_count(dev, count)
             } else {
                 let value: u16 = num(args.get(1), "dpi <value>")?;
+                let y_val = match y_opt {
+                    Some(s) => Some(s.parse::<u16>().map_err(|_| "--y takes a DPI value")?),
+                    None => None,
+                };
                 let stage = match stage_opt {
                     Some(s) => Some(s.parse::<u8>().map_err(|_| "--stage takes 0-5")?),
                     None => None,
                 };
-                dpi(dev, value, stage)
+                dpi(dev, spec, value, y_val, stage)
             }
         }
         "stage" => stage(dev, num(args.get(1), "stage <0-5>")?),
-        "rate" => rate(dev, num(args.get(1), "rate <hz>")?),
+        "rate" => rate(dev, spec, num(args.get(1), "rate <hz>")?),
         "debounce" => debounce(dev, num(args.get(1), "debounce <ms>")?),
         "sleep" => sleep_minutes(dev, num(args.get(1), "sleep <minutes>")?),
-        "profile" => {
-            let p: u8 = num(args.get(1), "profile <0-2>")?;
-            proto::set_profile(dev, p).map_err(io)?;
-            println!("profile {p}");
-            Ok(())
-        }
+        "profile" => run_profile(dev, spec, &args[1..], slot_opt.as_deref()),
         "lod" => {
-            let mm: u8 = num(args.get(1), "lod <mm>")?;
-            let index = match mm {
-                1 => 0,
-                2 => 1,
-                _ => return Err("lod takes 1 or 2 (mm)".into()),
-            };
-            flags(dev, |lod, _, _, _| *lod = index)?;
-            println!("lift-off distance {mm} mm");
+            let raw = args.get(1).ok_or("usage: mchose lod <0.7|1|2>")?;
+            let wire = spec.lod.parse_mm(raw)?;
+            backup_once(dev)?;
+            proto::set_sensor_settings(dev, wire, None, None, None, None, None).map_err(io)?;
+            println!("lift-off distance {}", spec.lod.wire_label(wire));
             Ok(())
         }
         "motion-sync" => {
             let on = onoff(args.get(1))? == 1;
-            flags(dev, |_, _, _, sync| *sync = on)?;
+            backup_once(dev)?;
+            let c = Config::read(dev).map_err(io)?;
+            proto::set_sensor_settings(dev, c.lod_wire(), None, None, Some(on), None, None)
+                .map_err(io)?;
             println!("motion sync {}", onoff_str(on));
             Ok(())
         }
         "ripple" => {
             let on = onoff(args.get(1))? == 1;
-            flags(dev, |_, r, _, _| *r = on)?;
+            backup_once(dev)?;
+            let c = Config::read(dev).map_err(io)?;
+            proto::set_sensor_settings(dev, c.lod_wire(), Some(on), None, None, None, None)
+                .map_err(io)?;
             println!("ripple control {}", onoff_str(on));
             Ok(())
         }
         "angle-snap" => {
             let on = onoff(args.get(1))? == 1;
-            flags(dev, |_, _, a, _| *a = on)?;
+            backup_once(dev)?;
+            let c = Config::read(dev).map_err(io)?;
+            proto::set_sensor_settings(dev, c.lod_wire(), None, Some(on), None, None, None)
+                .map_err(io)?;
             println!("angle snapping {}", onoff_str(on));
             Ok(())
         }
         "game-mode" => {
-            let mode: u8 = num(args.get(1), "game-mode <1|2|3>")?;
-            if !(1..=3).contains(&mode) {
-                return Err("game-mode takes 1, 2 or 3".into());
-            }
+            let raw = args.get(1).ok_or("usage: mchose game-mode <1|2|3|performance|esports|extreme>")?;
+            let mode = proto::parse_game_mode(raw)?;
+            backup_once(dev)?;
             proto::set_game_mode(dev, mode).map_err(io)?;
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            let (_, _, _, got) = proto::basics(dev).map_err(io)?;
-            if got != mode {
-                return Err(format!("the mouse did not take game mode {mode} (it reports {got})"));
+            println!("game mode {} ({})", mode, proto::game_mode_name(mode));
+            Ok(())
+        }
+        "rotate" => {
+            let raw = args.get(1).ok_or("usage: mchose rotate <-30..30|reset>")?;
+            let deg: i8 = if raw == "reset" {
+                0
+            } else {
+                raw.parse::<i8>().map_err(|_| "rotate takes -30 to 30 (degrees)")?
+            };
+            if !(-30..=30).contains(&deg) {
+                return Err("rotate takes -30 to 30 (degrees)".into());
             }
-            println!("game mode {mode}");
+            backup_once(dev)?;
+            proto::set_rotation(dev, deg).map_err(io)?;
+            println!("sensor rotation {deg}°");
+            Ok(())
+        }
+        "button" => run_button(dev, &args[1..]),
+        "macro" => run_macro_online(dev, &args[1..], mode_opt.as_deref()),
+        "light" => run_mouse_light(dev, &args[1..]),
+        "factory-reset" => {
+            if !yes_flag {
+                return Err("factory-reset wipes the active onboard profile. Re-run with --yes to confirm.".into());
+            }
+            backup_once(dev)?;
+            if dock_flag {
+                if let Ok(dock) = MagDock::open() {
+                    dock.reset().map_err(io)?;
+                    println!("MagDock lighting reset");
+                }
+            }
+            proto::factory_reset(dev).map_err(io)?;
+            println!("active onboard profile reset to factory defaults");
             Ok(())
         }
         "backup" => backup(dev, args.get(1).map(PathBuf::from)),
@@ -180,6 +274,7 @@ fn run(args: &[String]) -> R {
             Some(name) => {
                 let p = preset::get(name)
                     .ok_or_else(|| format!("no preset {name:?}. Try: mchose preset"))?;
+                backup_once(dev)?;
                 preset::apply(dev, &p).map_err(io)?;
                 println!("{name}");
                 describe(&p, "  ");
@@ -195,7 +290,8 @@ fn run(args: &[String]) -> R {
 
 fn devices() -> R {
     let found = mchose::device::candidates().map_err(io)?;
-    if found.is_empty() {
+    let docks = mchose::device::dock_candidates().unwrap_or_default();
+    if found.is_empty() && docks.is_empty() {
         println!("no MCHOSE configuration interface found");
         return Ok(());
     }
@@ -203,6 +299,15 @@ fn devices() -> R {
         let family = device::family_of(&n).label();
         println!(
             "{}  {:04x}:{:04x}  {}  [{family}]",
+            n.dev.display(),
+            n.vid,
+            n.pid,
+            n.name
+        );
+    }
+    for n in docks {
+        println!(
+            "{}  {:04x}:{:04x}  {}  [Dock]",
             n.dev.display(),
             n.vid,
             n.pid,
@@ -233,12 +338,20 @@ fn open_hint(path: &str, e: std::io::Error) -> String {
 
 // ----------------------------------------------------------------- reading
 
-fn info(dev: &HidRaw) -> R {
-    let id = proto::identity(dev).map_err(io)?;
+fn info(mouse: &Mouse, id: &proto::Identity, spec: L7ModelSpec) -> R {
+    let dev = &mouse.dev;
     let version = proto::version_string(dev).unwrap_or_default();
-    println!("device      {:04x}:{:04x}", id.vid, id.pid);
+    let rx_version = if id.connect_mode == 1 {
+        proto::receiver_version_string(dev).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    println!("model       {}", spec.name);
+    println!("device      {:04x}:{:04x} (usb {:04x}:{:04x})", id.vid, id.pid, mouse.vid, mouse.pid);
     if version.is_empty() {
         println!("firmware    {:#010x}", id.firmware);
+    } else if !rx_version.is_empty() {
+        println!("firmware    {version} (receiver {rx_version})");
     } else {
         println!("firmware    {version}");
     }
@@ -252,6 +365,17 @@ fn info(dev: &HidRaw) -> R {
         id.battery,
         if id.charging != 0 { ", charging" } else { "" }
     );
+    println!("sensor max  {} dpi, LOD {}", spec.dpi_max, spec.lod.labels().join(" / "));
+    if let Ok(dock) = MagDock::open() {
+        if let Ok(s) = dock.read_state() {
+            println!(
+                "dock        MCHOSE MagDock (FW {}, light {} / {})",
+                s.firmware,
+                if s.enabled { "on" } else { "off" },
+                s.mode
+            );
+        }
+    }
     Ok(())
 }
 
@@ -264,10 +388,15 @@ fn link_name(mode: u8) -> &'static str {
     }
 }
 
-fn show(dev: &HidRaw, raw_flag: bool) -> R {
+fn show(dev: &HidRaw, spec: L7ModelSpec, raw_flag: bool) -> R {
     let c = Config::read(dev).map_err(io)?;
+    let pname = proto::read_profile_name(dev, c.profile()).unwrap_or_default();
     let active = c.wireless_dpi_stage() as usize;
-    println!("profile     {}", c.profile());
+    if pname.is_empty() {
+        println!("profile     {}", c.profile());
+    } else {
+        println!("profile     {} ({pname})", c.profile());
+    }
     println!("stages      {} enabled", c.enabled_stages());
     for s in 0..DPI_STAGES {
         let mark = if s == active { "*" } else { " " };
@@ -275,7 +404,11 @@ fn show(dev: &HidRaw, raw_flag: bool) -> R {
         let axis = if y != 0 && y != c.dpi(s) { format!("  (Y {y})") } else { String::new() };
         println!("  {mark} {s}       {} dpi{axis}", c.dpi(s));
     }
-    println!("rate        {} (wired), {} (wireless)", rate_name(c.wired_rate_index()), rate_name(c.wireless_rate_index()));
+    println!(
+        "rate        {} (wired), {} (wireless)",
+        rate_name(c.wired_rate_index()),
+        rate_name(c.wireless_rate_index())
+    );
     println!("debounce    {} ms", c.debounce_ms());
     println!(
         "sleep       {}",
@@ -285,15 +418,20 @@ fn show(dev: &HidRaw, raw_flag: bool) -> R {
     println!("ripple      {}", onoff_str(ripple));
     println!("angle snap  {}", onoff_str(angle_snap));
     println!("motion sync {}", onoff_str(motion_sync));
+    let gm = c.sensor_game_mode();
+    println!("game mode   {} ({})", gm, proto::game_mode_name(gm));
+    println!("lod         {}", spec.lod.wire_label(c.lod_wire()));
+    println!("rotate      {}°", c.rotate_deg());
     println!("sensor      {:#04x}", c.sensor());
-    if let Ok((_, _, _, game)) = proto::basics(dev) {
-        println!("game mode   {game}");
+    let btns = buttons::buttons_from_config(&c, Some(dev));
+    println!("buttons");
+    for slot in ButtonSlot::ALL {
+        println!(
+            "  {:<8}  {}",
+            slot.cli_name(),
+            btns[slot.index()].label_for(slot)
+        );
     }
-    println!("rotate      {}", c.rotate());
-    println!(
-        "lod         {} mm (write-only, from this tool's state)",
-        if proto::stored_lod() == 0 { 1 } else { 2 }
-    );
     if raw_flag {
         println!("\nraw config  {}", proto::hex(&c.body));
     }
@@ -318,19 +456,59 @@ fn edit<F: Fn(&mut Config)>(dev: &HidRaw, change: F) -> Result<Config, String> {
     proto::confirm(dev, &c).map_err(io)
 }
 
-fn dpi(dev: &HidRaw, value: u16, stage: Option<u8>) -> R {
-    check_dpi(value)?;
+fn dpi(dev: &HidRaw, spec: L7ModelSpec, value: u16, y_value: Option<u16>, stage: Option<u8>) -> R {
+    check_dpi(spec, value)?;
+    if let Some(yv) = y_value {
+        check_dpi(spec, yv)?;
+    }
     let current = Config::read(dev).map_err(io)?;
     let target = stage.unwrap_or(current.wireless_dpi_stage()) as usize;
     if target >= DPI_STAGES {
         return Err(format!("stage must be 0-{}", DPI_STAGES - 1));
     }
-    edit(dev, |c| c.set_dpi(target, value))?;
-    println!("stage {target} set to {value} dpi");
+    backup_once(dev)?;
+    let mut xs = current.dpi_all();
+    let mut ys = current.dpi_y_all();
+    xs[target] = value;
+    ys[target] = y_value.unwrap_or(value);
+    if current.supports_xy_dpi() {
+        proto::set_dpi_xy(dev, current.wireless_dpi_stage(), current.enabled_stages(), &xs, &ys)
+            .map_err(io)?;
+    } else {
+        edit(dev, |c| c.set_dpi_xy(target, value, y_value.unwrap_or(value)))?;
+    }
+    if let Some(yv) = y_value.filter(|&y| y != value) {
+        println!("stage {target} set to X {value} / Y {yv} dpi");
+    } else {
+        println!("stage {target} set to {value} dpi");
+    }
     Ok(())
 }
 
-fn dpi_list(dev: &HidRaw, list: &str) -> R {
+fn dpi_count(dev: &HidRaw, count: u8) -> R {
+    if !(1..=DPI_STAGES as u8).contains(&count) {
+        return Err(format!("--count must be 1-{DPI_STAGES}"));
+    }
+    backup_once(dev)?;
+    let c = Config::read(dev).map_err(io)?;
+    let active = c.wireless_dpi_stage().min(count - 1);
+    proto::set_dpi_xy(dev, active, count, &c.dpi_all(), &c.dpi_y_all()).map_err(io)?;
+    println!("enabled DPI stages: {count}");
+    Ok(())
+}
+
+fn dpi_reset(dev: &HidRaw, spec: L7ModelSpec) -> R {
+    backup_once(dev)?;
+    let d = spec.default_dpi;
+    proto::set_dpi_xy(dev, 2, DPI_STAGES as u8, &d, &d).map_err(io)?;
+    println!(
+        "DPI restored to defaults: {}",
+        d.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+    );
+    Ok(())
+}
+
+fn dpi_list(dev: &HidRaw, spec: L7ModelSpec, list: &str) -> R {
     let values: Vec<u16> = list
         .split(',')
         .map(|v| v.trim().parse::<u16>().map_err(|_| format!("{v:?} is not a DPI value")))
@@ -339,21 +517,27 @@ fn dpi_list(dev: &HidRaw, list: &str) -> R {
         return Err(format!("--list takes exactly {DPI_STAGES} comma-separated values"));
     }
     for v in &values {
-        check_dpi(*v)?;
+        check_dpi(spec, *v)?;
     }
-    edit(dev, |c| {
-        for (s, v) in values.iter().enumerate() {
-            c.set_dpi(s, *v);
-        }
-        c.set_enabled_stages(DPI_STAGES as u8);
-    })?;
-    println!("stages set to {}", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "));
+    let mut arr = [0u16; DPI_STAGES];
+    arr.copy_from_slice(&values);
+    backup_once(dev)?;
+    let c = Config::read(dev).map_err(io)?;
+    proto::set_dpi_xy(dev, c.wireless_dpi_stage(), DPI_STAGES as u8, &arr, &arr).map_err(io)?;
+    println!(
+        "stages set to {}",
+        values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+    );
     Ok(())
 }
 
-fn check_dpi(value: u16) -> R {
-    if value < 50 || value > 26000 {
-        return Err(format!("{value} dpi is outside the sensor range (50 to 26000)"));
+fn check_dpi(spec: L7ModelSpec, value: u16) -> R {
+    if value < proto::DPI_MIN || value > spec.dpi_max {
+        return Err(format!(
+            "{value} dpi is outside the sensor range ({} to {})",
+            proto::DPI_MIN,
+            spec.dpi_max
+        ));
     }
     if value % 50 != 0 {
         return Err(format!("{value} dpi is not a multiple of 50"));
@@ -370,15 +554,21 @@ fn stage(dev: &HidRaw, n: u8) -> R {
     Ok(())
 }
 
-fn rate(dev: &HidRaw, hz: u32) -> R {
-    let index = RATES
+fn rate(dev: &HidRaw, spec: L7ModelSpec, hz: u32) -> R {
+    let index = spec
+        .rates
         .iter()
         .position(|r| *r == hz)
-        .ok_or_else(|| format!("rate must be one of {}", RATES.map(|r| r.to_string()).join(", ")))?
-        as u8;
+        .ok_or_else(|| {
+            let list = spec
+                .rates
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("rate must be one of {list}")
+        })? as u8;
     backup_once(dev)?;
-    // `0x11 0x41` owns the rate; the config block only mirrors it, so read it
-    // back rather than writing both and letting them fight.
     proto::set_report_rate(dev, index, index).map_err(io)?;
     std::thread::sleep(std::time::Duration::from_millis(60));
     let c = Config::read(dev).map_err(io)?;
@@ -397,19 +587,387 @@ fn debounce(dev: &HidRaw, ms: u8) -> R {
     if ms > 30 {
         return Err("debounce is 0 to 30 ms".into());
     }
-    edit(dev, |c| c.set_debounce_ms(ms))?;
+    backup_once(dev)?;
+    proto::set_debounce(dev, ms).map_err(io)?;
     println!("debounce {ms} ms");
     Ok(())
 }
 
 fn sleep_minutes(dev: &HidRaw, minutes: u8) -> R {
-    edit(dev, |c| c.set_sleep_minutes(minutes))?;
+    if minutes > 100 {
+        return Err("sleep is 0 to 100 minutes, 0 disables".into());
+    }
+    backup_once(dev)?;
+    proto::set_sleep(dev, minutes).map_err(io)?;
     if minutes == 0 {
         println!("sleep disabled");
     } else {
         println!("sleep after {minutes} min");
     }
     Ok(())
+}
+
+// ----------------------------------------------------------------- buttons
+
+fn run_button(dev: &HidRaw, args: &[String]) -> R {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "list" | "show" => {
+            let c = Config::read(dev).map_err(io)?;
+            let btns = buttons::buttons_from_config(&c, Some(dev));
+            for slot in ButtonSlot::ALL {
+                println!(
+                    "{:<8}  {}",
+                    slot.cli_name(),
+                    btns[slot.index()].label_for(slot)
+                );
+            }
+            Ok(())
+        }
+        "set" => {
+            let slot_str = args.get(1).ok_or("usage: mchose button set <slot> <action>")?;
+            let act_str = args.get(2).ok_or("usage: mchose button set <slot> <action>")?;
+            let slot = ButtonSlot::parse(slot_str)?;
+            let binding = ButtonBinding::parse_cli(act_str)?;
+            backup_once(dev)?;
+            match binding {
+                ButtonBinding::Macro(name) => {
+                    let m = buttons::load_macro(&name).map_err(io)?;
+                    buttons::upload_macro(dev, slot, &m).map_err(io)?;
+                    println!("{} -> macro {:?}", slot.cli_name(), m.name);
+                }
+                other => {
+                    buttons::set_button(dev, slot, &other).map_err(io)?;
+                    println!("{} -> {}", slot.cli_name(), other.label_for(slot));
+                }
+            }
+            Ok(())
+        }
+        "reset" => {
+            backup_once(dev)?;
+            match args.get(1).map(String::as_str).unwrap_or("all") {
+                "all" => {
+                    proto::reset_buttons(dev).map_err(io)?;
+                    println!("all buttons reset to defaults");
+                    Ok(())
+                }
+                slot_str => {
+                    let slot = ButtonSlot::parse(slot_str)?;
+                    buttons::set_button(dev, slot, &ButtonBinding::Default).map_err(io)?;
+                    println!("{} reset to default", slot.cli_name());
+                    Ok(())
+                }
+            }
+        }
+        other => Err(format!("unknown button subcommand {other:?} (list, set, reset)")),
+    }
+}
+
+// ------------------------------------------------------------------ macros
+
+fn run_macro_offline(args: &[String], mode_opt: Option<&str>) -> R {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "list" => {
+            let list = buttons::list_macros();
+            if list.is_empty() {
+                println!("no saved macros in {}", buttons::macros_dir().display());
+                return Ok(());
+            }
+            for m in list {
+                println!("{:<20}  mode={:<10}  steps={}", m.name, m.mode, m.steps.len());
+            }
+            Ok(())
+        }
+        "show" => {
+            let name = args.get(1).ok_or("usage: mchose macro show <name>")?;
+            let m = buttons::load_macro(name).map_err(io)?;
+            println!("{}", serde_json::to_string_pretty(&m).unwrap_or_default());
+            Ok(())
+        }
+        "create" => {
+            let name = args
+                .get(1)
+                .ok_or("usage: mchose macro create <name> [--mode once|hold|toggle|repeat:N] <steps...>")?;
+            let mode = match mode_opt {
+                Some(s) => MacroMode::parse(s)?,
+                None => MacroMode::Once,
+            };
+            let mut steps = Vec::new();
+            for tok in &args[2..] {
+                steps.extend(MacroStep::parse_cli(tok)?);
+            }
+            if steps.is_empty() {
+                return Err("provide at least one macro step (e.g. tap:F delay:50 tap:G)".into());
+            }
+            let m = Macro {
+                name: name.clone(),
+                mode,
+                steps,
+            };
+            let p = buttons::save_macro(&m).map_err(io)?;
+            println!("saved macro {name:?} ({} steps) to {}", m.steps.len(), p.display());
+            Ok(())
+        }
+        "delete" => {
+            let name = args.get(1).ok_or("usage: mchose macro delete <name>")?;
+            buttons::delete_macro(name).map_err(io)?;
+            println!("deleted macro {name:?}");
+            Ok(())
+        }
+        "export" => {
+            let name = args.get(1).ok_or("usage: mchose macro export <name> <file>")?;
+            let file = args.get(2).ok_or("usage: mchose macro export <name> <file>")?;
+            let m = buttons::load_macro(name).map_err(io)?;
+            buttons::export_macro(&m, std::path::Path::new(file)).map_err(io)?;
+            println!("exported macro {name:?} to {file}");
+            Ok(())
+        }
+        "import" => {
+            let file = args.get(1).ok_or("usage: mchose macro import <file>")?;
+            let m = buttons::import_macro(std::path::Path::new(file)).map_err(io)?;
+            let p = buttons::save_macro(&m).map_err(io)?;
+            println!("imported macro {:?} to {}", m.name, p.display());
+            Ok(())
+        }
+        other => Err(format!("unknown macro subcommand {other:?}")),
+    }
+}
+
+fn run_macro_online(dev: &HidRaw, args: &[String], _mode_opt: Option<&str>) -> R {
+    match args.first().map(String::as_str) {
+        Some("bind") => {
+            let slot_str = args.get(1).ok_or("usage: mchose macro bind <slot> <name>")?;
+            let name = args.get(2).ok_or("usage: mchose macro bind <slot> <name>")?;
+            let slot = ButtonSlot::parse(slot_str)?;
+            let m = buttons::load_macro(name).map_err(io)?;
+            backup_once(dev)?;
+            buttons::upload_macro(dev, slot, &m).map_err(io)?;
+            println!("bound macro {:?} to {}", m.name, slot.cli_name());
+            Ok(())
+        }
+        other => Err(format!("unknown macro subcommand {:?}", other.unwrap_or(""))),
+    }
+}
+
+// ----------------------------------------------------------------- lighting
+
+fn print_dock_state(s: &dock::DockState) {
+    println!("target      MCHOSE MagDock (FW {})", s.firmware);
+    println!("power       {}", onoff_str(s.enabled));
+    println!("mode        {}", s.mode);
+    println!("brightness  {}/5", s.brightness);
+    println!("speed       {}/5", s.speed);
+    println!("color       {}", dock::format_hex_color(s.color));
+    println!("direction   {}", s.direction.cli_name());
+}
+
+fn run_magdock_light(dock: &MagDock, args: &[String]) -> R {
+    let sub = args.first().map(String::as_str).unwrap_or("show");
+    match sub {
+        "show" => {
+            let s = dock.read_state().map_err(io)?;
+            print_dock_state(&s);
+            Ok(())
+        }
+        "on" | "off" => {
+            let mut s = dock.read_state().map_err(io)?;
+            s.enabled = sub == "on";
+            let after = dock.write_state(&s).map_err(io)?;
+            print_dock_state(&after);
+            Ok(())
+        }
+        "mode" => {
+            let m = DockMode::parse(args.get(1).ok_or("usage: mchose light mode <static|breath|twinkle|cycle|flow>")?)?;
+            let mut s = dock.read_state().map_err(io)?;
+            s.mode = m;
+            s.enabled = true;
+            let after = dock.write_state(&s).map_err(io)?;
+            print_dock_state(&after);
+            Ok(())
+        }
+        "color" => {
+            let c = dock::parse_hex_color(args.get(1).ok_or("usage: mchose light color <#RRGGBB>")?)?;
+            let mut s = dock.read_state().map_err(io)?;
+            s.color = c;
+            s.enabled = true;
+            let after = dock.write_state(&s).map_err(io)?;
+            print_dock_state(&after);
+            Ok(())
+        }
+        "brightness" => {
+            let b: u8 = num(args.get(1), "light brightness <1-5>")?;
+            if !(1..=5).contains(&b) {
+                return Err("MagDock brightness is 1 to 5".into());
+            }
+            let mut s = dock.read_state().map_err(io)?;
+            s.brightness = b;
+            s.enabled = true;
+            let after = dock.write_state(&s).map_err(io)?;
+            print_dock_state(&after);
+            Ok(())
+        }
+        "speed" => {
+            let sp: u8 = num(args.get(1), "light speed <1-5>")?;
+            if !(1..=5).contains(&sp) {
+                return Err("MagDock speed is 1 to 5".into());
+            }
+            let mut s = dock.read_state().map_err(io)?;
+            s.speed = sp;
+            let after = dock.write_state(&s).map_err(io)?;
+            print_dock_state(&after);
+            Ok(())
+        }
+        "direction" => {
+            let d = DockDirection::parse(args.get(1).ok_or("usage: mchose light direction <cw|ccw>")?)?;
+            let mut s = dock.read_state().map_err(io)?;
+            s.direction = d;
+            let after = dock.write_state(&s).map_err(io)?;
+            print_dock_state(&after);
+            Ok(())
+        }
+        "reset" => {
+            let after = dock.reset().map_err(io)?;
+            println!("MagDock lighting reset");
+            print_dock_state(&after);
+            Ok(())
+        }
+        other => Err(format!("unknown light subcommand {other:?}")),
+    }
+}
+
+fn print_mouse_light_state(l: &proto::MouseLight) {
+    println!("target      mouse / wired dock RGB");
+    println!("power       {}", onoff_str(l.enable));
+    println!("mode        {}", dock::mouse_light_mode_name(l.id));
+    println!("brightness  {}/100", l.brightness);
+    println!("speed       {}/2", l.speed);
+    println!("color       {}", dock::format_hex_color(l.color));
+    println!("direction   {}", if l.direction == 0 { "cw" } else { "ccw" });
+}
+
+fn run_mouse_light(dev: &HidRaw, args: &[String]) -> R {
+    let sub = args.first().map(String::as_str).unwrap_or("show");
+    let mut l = proto::read_mouse_light(dev)
+        .map_err(|_| "no lighting-capable dock or mouse connected (connect MagDock or K7 wired dock)".to_string())?;
+    match sub {
+        "show" => {
+            print_mouse_light_state(&l);
+            return Ok(());
+        }
+        "on" | "off" => l.enable = sub == "on",
+        "mode" => {
+            l.id = dock::parse_mouse_light_mode(args.get(1).ok_or("usage: mchose light mode <name>")?)?;
+            l.enable = true;
+        }
+        "color" => {
+            let c = dock::parse_hex_color(args.get(1).ok_or("usage: mchose light color <#RRGGBB>")?)?;
+            l.color = c;
+            l.color2 = c;
+            l.enable = true;
+        }
+        "brightness" => {
+            let b: u8 = num(args.get(1), "light brightness <0-100>")?;
+            l.brightness = b.min(100);
+            l.enable = b > 0;
+        }
+        "speed" => {
+            let sp: u8 = num(args.get(1), "light speed <0-2>")?;
+            l.speed = sp.min(2);
+        }
+        "direction" => {
+            let d = DockDirection::parse(args.get(1).ok_or("usage: mchose light direction <cw|ccw>")?)?;
+            l.direction = if d == DockDirection::Clockwise { 0 } else { 1 };
+        }
+        other => return Err(format!("unknown light subcommand {other:?}")),
+    }
+    proto::write_mouse_light(dev, &l).map_err(io)?;
+    print_mouse_light_state(&l);
+    Ok(())
+}
+
+// ----------------------------------------------------------------- profiles
+
+fn run_profile(dev: &HidRaw, spec: L7ModelSpec, args: &[String], slot_opt: Option<&str>) -> R {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            let c = Config::read(dev).map_err(io)?;
+            let names = profile::onboard_names(dev);
+            println!("onboard profiles:");
+            for (i, n) in names.iter().enumerate() {
+                let mark = if i as u8 == c.profile() { "*" } else { " " };
+                let label = if n.is_empty() { "(unnamed)" } else { n.as_str() };
+                println!("  {mark} {i}  {label}");
+            }
+            let local = profile::list_profiles();
+            if !local.is_empty() {
+                println!("\nlocal profiles ({}):", profile::profiles_dir().display());
+                for p in local {
+                    println!("    {}  ({} dpi stage {}, {} Hz)", p.name, p.dpi_x[p.active_stage as usize], p.active_stage, p.wireless_rate_hz);
+                }
+            }
+            Ok(())
+        }
+        "rename" => {
+            let slot: u8 = num(args.get(1), "profile rename <0-2> <name>")?;
+            if slot > 2 {
+                return Err("profile slot must be 0, 1 or 2".into());
+            }
+            let name = args.get(2).ok_or("usage: mchose profile rename <0-2> <name>")?;
+            proto::write_profile_name(dev, slot, name).map_err(io)?;
+            println!("profile {slot} renamed to {name:?}");
+            Ok(())
+        }
+        "save" => {
+            let name = args.get(1).ok_or("usage: mchose profile save <name>")?;
+            let p = profile::capture_from_mouse(dev, spec, name).map_err(io)?;
+            let path = profile::save_profile(&p).map_err(io)?;
+            println!("saved profile {name:?} to {}", path.display());
+            Ok(())
+        }
+        "load" => {
+            let name = args.get(1).ok_or("usage: mchose profile load <name> [--slot 0-2]")?;
+            let p = profile::load_profile(name).map_err(io)?;
+            let slot = match slot_opt {
+                Some(s) => s.parse::<u8>().map_err(|_| "--slot takes 0-2")?,
+                None => Config::read(dev).map_err(io)?.profile(),
+            };
+            if slot > 2 {
+                return Err("--slot takes 0-2".into());
+            }
+            backup_once(dev)?;
+            profile::apply_to_onboard(dev, spec, slot, &p).map_err(io)?;
+            println!("loaded profile {:?} into onboard slot {slot}", p.name);
+            Ok(())
+        }
+        "delete" => {
+            let name = args.get(1).ok_or("usage: mchose profile delete <name>")?;
+            profile::delete_profile(name).map_err(io)?;
+            println!("deleted profile {name:?}");
+            Ok(())
+        }
+        "export" => {
+            let name = args.get(1).ok_or("usage: mchose profile export <name> <file>")?;
+            let file = args.get(2).ok_or("usage: mchose profile export <name> <file>")?;
+            let p = profile::load_profile(name).map_err(io)?;
+            profile::export_file(&p, std::path::Path::new(file)).map_err(io)?;
+            println!("exported profile {name:?} to {file}");
+            Ok(())
+        }
+        "import" => {
+            let file = args.get(1).ok_or("usage: mchose profile import <file>")?;
+            let p = profile::import_file(std::path::Path::new(file)).map_err(io)?;
+            let path = profile::save_profile(&p).map_err(io)?;
+            println!("imported profile {:?} to {}", p.name, path.display());
+            Ok(())
+        }
+        s if matches!(s, "0" | "1" | "2") => {
+            let p: u8 = s.parse().unwrap();
+            proto::set_profile(dev, p).map_err(io)?;
+            println!("profile {p}");
+            Ok(())
+        }
+        other => Err(format!("unknown profile subcommand {other:?}")),
+    }
 }
 
 // ------------------------------------------------------------------ backup
@@ -460,18 +1018,6 @@ fn restore(dev: &HidRaw, from: &str) -> R {
     proto::confirm(dev, &c).map_err(io)?;
     println!("restored from {from}");
     Ok(())
-}
-
-// ------------------------------------------------------------------- flags
-
-/// The four sensor flags travel together in one command, so read the live set,
-/// change the one asked for, and send them all.
-fn flags<F: Fn(&mut u8, &mut bool, &mut bool, &mut bool)>(dev: &HidRaw, change: F) -> R {
-    let c = Config::read(dev).map_err(io)?;
-    let (mut ripple, mut angle_snap, mut motion_sync) = c.perf_flags();
-    let mut lod = proto::stored_lod();
-    change(&mut lod, &mut ripple, &mut angle_snap, &mut motion_sync);
-    proto::set_flags(dev, lod, ripple, angle_snap, motion_sync).map_err(io)
 }
 
 // ----------------------------------------------------------------- presets

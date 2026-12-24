@@ -65,6 +65,19 @@ pub fn candidates() -> io::Result<Vec<Node>> {
         .collect())
 }
 
+/// MagDock wireless charging base nodes (3837:1012, usage page 0xFF00).
+pub fn dock_candidates() -> io::Result<Vec<Node>> {
+    let nodes = hidraw::nodes()?;
+    Ok(nodes
+        .into_iter()
+        .filter(|n| {
+            n.vid == 0x3837
+                && n.pid == 0x1012
+                && hidraw::has_usage_page(&n.descriptor, 0xFF00)
+        })
+        .collect())
+}
+
 pub fn family_of(node: &Node) -> Family {
     if v3::is_v3_device(node.vid, node.pid, &node.descriptor) {
         Family::V3
@@ -77,7 +90,7 @@ pub fn family_of(node: &Node) -> Family {
 
 fn is_preferred_wired(node: &Node) -> bool {
     match family_of(node) {
-        Family::L7 => node.pid == 0x00b0,
+        Family::L7 => !proto::is_dongle_pid(node.pid),
         Family::G3 => node.pid == 0x418c,
         Family::V3 => !v3::is_dongle(node.pid),
     }
@@ -311,5 +324,25 @@ mod tests {
             descriptor: vec![0x06, 0x01, 0xff, 0x85, 0x4d, 0x81, 0x02, 0x91, 0x02],
         };
         assert_eq!(family_of(&unknown_v3), Family::V3);
+    }
+
+    #[test]
+    fn wired_l7_preferred_over_dongles() {
+        let dongle = Node {
+            dev: "dongle".into(),
+            vid: 0x5253,
+            pid: 0x1020,
+            name: "RealTek MCHOSE K7 Ultra".into(),
+            descriptor: vec![0x06, 0x01, 0xff, 0x85, 0x11, 0xb1, 0x02],
+        };
+        let wired_k7 = Node {
+            dev: "wired".into(),
+            vid: 0x3837,
+            pid: 0x4150,
+            name: "MCHOSE K7 Ultra".into(),
+            descriptor: vec![0x06, 0x01, 0xff, 0x85, 0x11, 0xb1, 0x02],
+        };
+        assert!(!is_preferred_wired(&dongle));
+        assert!(is_preferred_wired(&wired_k7));
     }
 }
