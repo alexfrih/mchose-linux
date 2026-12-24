@@ -54,6 +54,7 @@ mchose - configure MCHOSE mice on Linux
   mchose light brightness <n>    1-5 (MagDock) or 0-100 (wired dock)
   mchose light speed <n>         1-5 (MagDock) or 0-2 (wired dock)
   mchose light direction <cw|ccw>
+  mchose light battery [--low N] [--brightness 1-5] [--watch [S]] [--off-when-offline]
   mchose light reset             reset dock lighting
 
   mchose profile                 list the 3 onboard slots and local profiles
@@ -107,6 +108,11 @@ fn run(args: &[String]) -> R {
     let count_opt = take_option(&mut args, "--count");
     let list_opt = take_option(&mut args, "--list");
     let mode_opt = take_option(&mut args, "--mode");
+    let low_opt = take_option(&mut args, "--low");
+    let brightness_opt = take_option(&mut args, "--brightness");
+    let interval_opt = take_option(&mut args, "--interval");
+    let off_when_offline = take_flag(&mut args, "--off-when-offline");
+    let watch_secs = take_watch_opt(&mut args, interval_opt.as_deref())?;
 
     let command = args.first().map(String::as_str).unwrap_or("info");
     if matches!(command, "-h" | "--help" | "help") {
@@ -124,6 +130,32 @@ fn run(args: &[String]) -> R {
             println!("{line}");
         }
         return Ok(());
+    }
+    // `mchose light battery` reads mouse battery (L7, G3, or V3) and syncs dock LED.
+    if command == "light" && args.get(1).map(String::as_str) == Some("battery") {
+        let low = match low_opt {
+            Some(s) => s.parse::<u8>().map_err(|_| "--low takes 0-100")?.min(100),
+            None => 10,
+        };
+        let brightness = match brightness_opt {
+            Some(s) => {
+                let b = s.parse::<u8>().map_err(|_| "--brightness takes 1-5")?;
+                if !(1..=5).contains(&b) {
+                    return Err("--brightness takes 1-5".into());
+                }
+                Some(b)
+            }
+            None => None,
+        };
+        return run_light_battery(
+            explicit.as_deref(),
+            mouse_flag,
+            dock_flag,
+            low,
+            brightness,
+            watch_secs,
+            off_when_offline,
+        );
     }
     // Commands that can run against MagDock alone when no mouse flag is set.
     if command == "light" && !mouse_flag {
@@ -880,6 +912,148 @@ fn run_mouse_light(dev: &HidRaw, args: &[String]) -> R {
         other => return Err(format!("unknown light subcommand {other:?}")),
     }
     proto::write_mouse_light(dev, &l).map_err(io)?;
+    print_mouse_light_state(&l);
+    Ok(())
+}
+
+struct BatteryStatus {
+    percent: u8,
+    online: bool,
+    charging: bool,
+}
+
+fn read_mouse_battery(explicit: Option<&str>) -> Result<BatteryStatus, String> {
+    let mouse = open_device(explicit)?;
+    match mouse.family {
+        Family::L7 => {
+            let id = proto::identity(&mouse.dev).map_err(io)?;
+            Ok(BatteryStatus {
+                percent: id.battery,
+                online: id.connected,
+                charging: id.charging != 0,
+            })
+        }
+        Family::G3 => {
+            let wired = mouse.pid == 0x418c;
+            let online = wired || g3::online(&mouse.dev).unwrap_or(1) != 0;
+            let (percent, charging) = g3::battery(&mouse.dev).map_err(io)?;
+            Ok(BatteryStatus {
+                percent,
+                online,
+                charging,
+            })
+        }
+        Family::V3 => {
+            let info = v3::info(&mouse.dev).map_err(io)?;
+            let wired = !v3::is_dongle(mouse.pid);
+            Ok(BatteryStatus {
+                percent: info.battery,
+                online: wired || info.connect_status != 0 || info.battery > 0,
+                charging: info.charging,
+            })
+        }
+    }
+}
+
+fn apply_battery_to_magdock(
+    dock: &MagDock,
+    explicit: Option<&str>,
+    low: u8,
+    brightness: Option<u8>,
+    off_when_offline: bool,
+) -> R {
+    let cur = dock.read_state().map_err(io)?;
+    let status = match read_mouse_battery(explicit) {
+        Ok(s) => s,
+        Err(e) => {
+            if off_when_offline {
+                if cur.enabled {
+                    let mut off = cur.clone();
+                    off.enabled = false;
+                    dock.write_state(&off).map_err(io)?;
+                    println!("mouse offline ({e}); MagDock LED turned off");
+                } else {
+                    println!("mouse offline; MagDock LED already off");
+                }
+                return Ok(());
+            }
+            return Err(e);
+        }
+    };
+    if !status.online {
+        if off_when_offline {
+            if cur.enabled {
+                let mut off = cur.clone();
+                off.enabled = false;
+                dock.write_state(&off).map_err(io)?;
+                println!("mouse offline; MagDock LED turned off");
+            } else {
+                println!("mouse offline; MagDock LED already off");
+            }
+        } else {
+            println!("mouse is offline; leaving MagDock LED unchanged");
+        }
+        return Ok(());
+    }
+    let target = dock::battery_dock_state(&cur, status.percent, low, brightness);
+    let color = dock::format_hex_color(target.color);
+    let charge = if status.charging { ", charging" } else { "" };
+    if dock::same_visual(&cur, &target) {
+        println!(
+            "battery {}%{charge} -> MagDock already {} {} (brightness {}/5)",
+            status.percent, target.mode, color, target.brightness
+        );
+        return Ok(());
+    }
+    let after = dock.write_state(&target).map_err(io)?;
+    println!(
+        "battery {}%{charge} -> MagDock {} {} (brightness {}/5)",
+        status.percent,
+        after.mode,
+        dock::format_hex_color(after.color),
+        after.brightness
+    );
+    Ok(())
+}
+
+fn run_light_battery(
+    explicit: Option<&str>,
+    mouse_flag: bool,
+    dock_flag: bool,
+    low: u8,
+    brightness: Option<u8>,
+    watch_secs: Option<u64>,
+    off_when_offline: bool,
+) -> R {
+    if !mouse_flag {
+        if let Ok(dock) = MagDock::open() {
+            if let Some(interval) = watch_secs {
+                println!("watching mouse battery every {interval}s (low threshold {low}%); Ctrl+C to stop");
+                loop {
+                    if let Err(e) =
+                        apply_battery_to_magdock(&dock, explicit, low, brightness, off_when_offline)
+                    {
+                        eprintln!("mchose: {e}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(interval));
+                }
+            }
+            return apply_battery_to_magdock(&dock, explicit, low, brightness, off_when_offline);
+        }
+        if dock_flag {
+            return Err("no MCHOSE MagDock found".into());
+        }
+    }
+    // Fallback: native hardware battery mode (`id = 1`) on wired RGB docks (e.g. K7 Ultra 3837:1001).
+    let mouse = open_device(explicit)?;
+    if mouse.family != Family::L7 {
+        return Err("no MCHOSE MagDock found".into());
+    }
+    let mut l = proto::read_mouse_light(&mouse.dev)
+        .map_err(|_| "no lighting-capable dock or mouse connected (connect MagDock or K7 wired dock)".to_string())?;
+    l.enable = true;
+    l.id = 1; // battery level mode
+    proto::write_mouse_light(&mouse.dev, &l).map_err(io)?;
     print_mouse_light_state(&l);
     Ok(())
 }
@@ -1791,4 +1965,29 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn take_watch_opt(args: &mut Vec<String>, interval_opt: Option<&str>) -> Result<Option<u64>, String> {
+    let explicit_interval = match interval_opt {
+        Some(s) => Some(s.parse::<u64>().map_err(|_| "--interval takes seconds")?),
+        None => None,
+    };
+    let Some(i) = args
+        .iter()
+        .position(|a| a == "--watch" || a.starts_with("--watch="))
+    else {
+        return Ok(None);
+    };
+    let arg = args.remove(i);
+    if let Some(v) = arg.strip_prefix("--watch=") {
+        let s = v.parse::<u64>().map_err(|_| "--watch takes seconds")?;
+        return Ok(Some(s.max(5)));
+    }
+    if i < args.len() {
+        if let Ok(s) = args[i].parse::<u64>() {
+            args.remove(i);
+            return Ok(Some(s.max(5)));
+        }
+    }
+    Ok(Some(explicit_interval.unwrap_or(60).max(5)))
 }

@@ -186,6 +186,7 @@ enum Cmd {
     MacroExport(String, PathBuf),
     MacroImport(PathBuf),
     DockWrite(DockState),
+    DockSyncBattery,
     DockReset,
     MouseLightWrite(MouseLight),
     Backup(PathBuf),
@@ -203,11 +204,27 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context) {
         let mut status: Option<String> = None;
         let result = (|| -> Result<Snapshot, String> {
             // Handle dock-only commands smoothly even if no mouse is touched
-            if matches!(cmd, Cmd::DockWrite(_) | Cmd::DockReset) {
+            if matches!(cmd, Cmd::DockWrite(_) | Cmd::DockReset | Cmd::DockSyncBattery) {
                 let dock = MagDock::open().map_err(str_err)?;
+                let m = open()?;
                 match &cmd {
                     Cmd::DockWrite(s) => {
                         dock.write_state(s).map_err(str_err)?;
+                    }
+                    Cmd::DockSyncBattery => {
+                        let snap = read_any(&m)?;
+                        if !snap.online {
+                            return Err("mouse is offline; cannot sync MagDock to battery".into());
+                        }
+                        let cur = dock.read_state().map_err(str_err)?;
+                        let target = dock::battery_dock_state(&cur, snap.battery, 10, None);
+                        dock.write_state(&target).map_err(str_err)?;
+                        status = Some(format!(
+                            "MagDock synced to battery ({}% -> {} {})",
+                            snap.battery,
+                            target.mode,
+                            dock::format_hex_color(target.color)
+                        ));
                     }
                     Cmd::DockReset => {
                         dock.reset().map_err(str_err)?;
@@ -215,7 +232,6 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context) {
                     }
                     _ => {}
                 }
-                let m = open()?;
                 return read_any(&m);
             }
 
@@ -401,7 +417,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context) {
                             thread::sleep(std::time::Duration::from_millis(200));
                             status = Some("Active onboard profile reset to factory defaults".into());
                         }
-                        Cmd::DockWrite(_) | Cmd::DockReset => {}
+                        Cmd::DockWrite(_) | Cmd::DockSyncBattery | Cmd::DockReset => {}
                     }
                     read_l7(&m, &id, spec)
                 }
@@ -1545,8 +1561,19 @@ impl App {
                 }
 
                 ui.add_space(8.0);
-                if chip(ui, "Reset dock lighting", false, ui.available_width()).clicked() {
-                    self.send(Cmd::DockReset);
+                let bw = share(ui, 2);
+                let mut action: Option<Cmd> = None;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    if chip(ui, "Sync to battery", false, bw).clicked() {
+                        action = Some(Cmd::DockSyncBattery);
+                    }
+                    if chip(ui, "Reset dock lighting", false, bw).clicked() {
+                        action = Some(Cmd::DockReset);
+                    }
+                });
+                if let Some(cmd) = action {
+                    self.send(cmd);
                 } else if changed {
                     self.dock_draft = Some(d.clone());
                     self.send(Cmd::DockWrite(d));

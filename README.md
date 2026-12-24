@@ -108,6 +108,8 @@ mchose macro bind forward reload
 mchose light                   # MagDock / wired dock RGB status
 mchose light mode static
 mchose light color '#783ECD'
+mchose light battery           # map mouse battery 0-100% (red -> green, breath red <10%)
+mchose light battery --watch 60 # keep MagDock LED synced (e.g. from a user systemd unit)
 mchose profile                 # list onboard slots & local JSON profiles
 mchose profile save mine
 mchose profile load mine --slot 1
@@ -121,6 +123,12 @@ Every write is read back and compared, so a command that prints a result changed
 the mouse. A command that could not is an error, never a silent no-op. The first
 write of any kind saves the mouse's original configuration to
 `~/.local/state/mchose/config.original.bin`, once, so there is always a way back.
+
+`mchose light battery` works across all three mouse families (L7, G3, V3) and
+updates the MagDock LED only when the color or mode actually changes; add
+`--low <pct>` (default `10`), `--brightness <1-5>`, `--off-when-offline`, or
+`--watch [secs]` (foreground loop suitable for a `systemd --user` service or
+timer).
 
 `mchose-gui`, or **Mouse** in your application launcher, is the same thing in one
 window with an onboard profile switcher and five tabs (**Buttons**, **DPI**,

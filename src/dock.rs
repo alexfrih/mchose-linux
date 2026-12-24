@@ -250,6 +250,53 @@ pub fn format_hex_color(c: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
 
+/// Smooth perceptual red (0%) -> yellow/amber (50%) -> green (100%) gradient.
+pub fn battery_color(percent: u8) -> [u8; 3] {
+    let p = percent.min(100);
+    if p <= 50 {
+        [255, ((p as u16 * 220) / 50) as u8, 0]
+    } else {
+        [
+            (((100 - p) as u16 * 255) / 50) as u8,
+            (220 + ((p - 50) as u16 * 35) / 50) as u8,
+            0,
+        ]
+    }
+}
+
+/// Compute the target MagDock LED state for a given mouse battery level.
+/// Below `low_threshold`, switches to hardware pulsing red (`DockMode::Breath`).
+pub fn battery_dock_state(
+    current: &DockState,
+    percent: u8,
+    low_threshold: u8,
+    brightness: Option<u8>,
+) -> DockState {
+    let mut next = current.clone();
+    next.enabled = true;
+    if let Some(b) = brightness {
+        next.brightness = b.clamp(1, 5);
+    }
+    if percent < low_threshold {
+        next.mode = DockMode::Breath;
+        next.color = [255, 0, 0];
+    } else {
+        next.mode = DockMode::Static;
+        next.color = battery_color(percent);
+    }
+    next
+}
+
+/// Compare only the visually observable LED fields so watch/one-shot modes
+/// skip redundant USB writes when nothing changed.
+pub fn same_visual(a: &DockState, b: &DockState) -> bool {
+    a.enabled == b.enabled
+        && a.mode == b.mode
+        && a.brightness == b.brightness
+        && a.color == b.color
+        && a.direction == b.direction
+}
+
 pub struct MagDock {
     dev: HidRaw,
 }
@@ -381,5 +428,59 @@ mod tests {
         assert_eq!(parse_hex_color("#783ecd").unwrap(), [0x78, 0x3E, 0xCD]);
         assert_eq!(format_hex_color([0x78, 0x3E, 0xCD]), "#783ECD");
         assert!(parse_hex_color("#123").is_err());
+    }
+
+    #[test]
+    fn battery_color_gradient_monotonic() {
+        assert_eq!(battery_color(0), [255, 0, 0]);
+        assert_eq!(battery_color(50), [255, 220, 0]);
+        assert_eq!(battery_color(100), [0, 255, 0]);
+        assert_eq!(battery_color(150), [0, 255, 0]);
+        // Green monotonically increases across 0..=100; red monotonically decreases.
+        for p in 0..100u8 {
+            let a = battery_color(p);
+            let b = battery_color(p + 1);
+            assert!(b[1] >= a[1], "green dropped from {p}% to {}%", p + 1);
+            assert!(b[0] <= a[0], "red increased from {p}% to {}%", p + 1);
+            assert_eq!(a[2], 0);
+        }
+    }
+
+    #[test]
+    fn battery_dock_state_low_vs_normal() {
+        let base = DockState::default();
+        let low = battery_dock_state(&base, 8, 10, Some(4));
+        assert!(low.enabled);
+        assert_eq!(low.mode, DockMode::Breath);
+        assert_eq!(low.color, [255, 0, 0]);
+        assert_eq!(low.brightness, 4);
+
+        let mid = battery_dock_state(&base, 50, 10, None);
+        assert!(mid.enabled);
+        assert_eq!(mid.mode, DockMode::Static);
+        assert_eq!(mid.color, [255, 220, 0]);
+        assert_eq!(mid.brightness, base.brightness);
+    }
+
+    #[test]
+    fn same_visual_ignores_metadata() {
+        let a = DockState {
+            enabled: true,
+            mode: DockMode::Static,
+            mode_num: 5,
+            speed: 2,
+            brightness: 4,
+            color: [0, 255, 0],
+            direction: DockDirection::CounterClockwise,
+            firmware: "0004".into(),
+        };
+        let mut b = a.clone();
+        b.mode_num = 6;
+        b.speed = 4;
+        b.firmware = "0005".into();
+        assert!(same_visual(&a, &b));
+
+        b.color = [10, 255, 0];
+        assert!(!same_visual(&a, &b));
     }
 }
