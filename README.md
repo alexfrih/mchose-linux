@@ -11,7 +11,7 @@ debounce and sleep, from a CLI or a small window. No vendor driver, no browser.
 independent Linux port of settings the vendor only ships for Windows and a web
 page.*
 
-<img src="docs/window.png" width="360" alt="The mchose-linux window: preset row, six DPI stages, report rate, sensor settings, debounce and sleep">
+<img src="docs/window.png" width="360" alt="The mchose-linux window showing a connected MCHOSE K7 Ultra: onboard profile strip, Buttons, DPI, Lighting, Performance and Other tabs, presets, performance mode, report rate, sensor settings, debounce and sleep">
 <img src="docs/cli.png" width="360" alt="mchose info, mchose show and mchose preset in a terminal, reporting a real MCHOSE L7 Pro">
 
 </div>
@@ -123,9 +123,11 @@ write of any kind saves the mouse's original configuration to
 `~/.local/state/mchose/config.original.bin`, once, so there is always a way back.
 
 `mchose-gui`, or **Mouse** in your application launcher, is the same thing in one
-window. Everything applies as you touch it and the mouse is read back
-afterwards, so what is on screen is what the mouse holds, never what was asked
-for.
+window with an onboard profile switcher and five tabs (**Buttons**, **DPI**,
+**Lighting**, **Performance**, and **Other**; tabs without hardware support
+are hidden automatically on G3/V3 devices or when no RGB dock is connected).
+Everything applies as you touch it and the mouse is read back afterwards, so
+what is on screen is what the mouse holds, never what was asked for.
 
 ## Presets
 
