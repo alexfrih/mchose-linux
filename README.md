@@ -130,6 +130,46 @@ updates the MagDock LED only when the color or mode actually changes; add
 `--watch [secs]` (foreground loop suitable for a `systemd --user` service or
 timer).
 
+### Automatic MagDock battery LED (systemd user timer)
+
+To keep the MagDock LED synced without running a resident daemon or leaving
+`mchose-gui` open, create a oneshot `systemd --user` service and timer. The
+timer wakes briefly every 2 minutes and skips USB writes whenever the LED color
+and mode have not changed.
+
+`~/.config/systemd/user/mchose-battery-led.service`:
+
+```ini
+[Unit]
+Description=Sync MCHOSE MagDock LED with mouse battery level
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/mchose light battery
+```
+
+`~/.config/systemd/user/mchose-battery-led.timer`:
+
+```ini
+[Unit]
+Description=Periodically sync MCHOSE MagDock LED with mouse battery level
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=2min
+Unit=mchose-battery-led.service
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable and start the timer:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now mchose-battery-led.timer
+```
+
 `mchose-gui`, or **Mouse** in your application launcher, is the same thing in one
 window with an onboard profile switcher and five tabs (**Buttons**, **DPI**,
 **Lighting**, **Performance**, and **Other**; tabs without hardware support
