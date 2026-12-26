@@ -179,10 +179,18 @@ pub fn nodes() -> io::Result<Vec<Node>> {
     Ok(out)
 }
 
+/// True when the descriptor declares the given 16-bit vendor usage page:
+/// `06 LO HI` = Usage Page (16-bit little-endian).
+pub fn has_usage_page(descriptor: &[u8], page: u16) -> bool {
+    let lo = (page & 0xFF) as u8;
+    let hi = (page >> 8) as u8;
+    descriptor.windows(3).any(|w| w == [0x06, lo, hi])
+}
+
 /// True when the descriptor declares the vendor usage page the config
 /// protocol lives on: `06 01 FF` = Usage Page (Vendor 0xFF01).
 pub fn has_config_collection(descriptor: &[u8]) -> bool {
-    descriptor.windows(3).any(|w| w == [0x06, 0x01, 0xFF])
+    has_usage_page(descriptor, 0xFF01)
 }
 
 /// True when the descriptor declares any Feature report. L7-family mice
@@ -283,5 +291,18 @@ mod tests {
         assert!(has_config_collection(&v3_desc));
         assert!(!has_feature_report(&v3_desc));
         assert!(has_report_id(&v3_desc, 0x4D));
+    }
+
+    #[test]
+    fn magdock_descriptor_usage_page_0xff00() {
+        // Captured report descriptor from a real MCHOSE MagDock (3837:1012).
+        const MAGDOCK_DESC: &[u8] = &[
+            0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x02, 0x15, 0x00, 0x26, 0x00, 0xff,
+            0x75, 0x08, 0x95, 0x40, 0x81, 0x06, 0x09, 0x02, 0x15, 0x00, 0x26, 0x00, 0xff, 0x75,
+            0x08, 0x95, 0x40, 0x91, 0x06, 0xc0,
+        ];
+        assert!(has_usage_page(MAGDOCK_DESC, 0xFF00));
+        assert!(!has_config_collection(MAGDOCK_DESC));
+        assert!(!has_feature_report(MAGDOCK_DESC));
     }
 }

@@ -58,11 +58,12 @@ command does not match, and up to 5 times on a busy device.
 | Report | Cmd | Fields |
 |---|---|---|
 | `0x11` | `0x03` | `bond:u8`, `vid:u16`, `pid:u16`, `connect:u8`, `game:u8` |
-| `0x11` | `0x04` | `versionLength:u8`, `version:char[versionLength]` |
+| `0x11` | `0x04` | `[0x00]` mouse firmware or `[0xAA]` receiver firmware -> `versionLength:u8`, `version:char[versionLength]` |
 | `0x11` | `0x06` | `vid:u16`, `pid:u16`, `fwVersion:u32`, `connectMode:bit3`, `connectStatus:bit1`, `_:bit4`, `batteryLevel:u8`, `chargeStatus:u8` |
 | `0x11` | `0x1b` | RGB: `enable`, `id`, `useIndependent`, `brightness`, `lightSetting`, `closeTime`, `speed`, `openRandomColor`, `red`, `green`, `blue`, `red2`, `green2`, `blue2`, `changeDirect` |
 | `0x12` | `0x67` | full config, see below |
-| `0x12` | `0x65` / `0x77` / `0x63` | macro body / macro data / macro name |
+| `0x12` | `0x65` / `0x77` / `0x63` | macro body / macro data / macro name (`[buttonIndex]`) |
+| `0x12` | `0x68` | onboard profile name (`[profileIndex]` -> `[profileIndex, utf8...]`) |
 
 All multi-byte integers are little-endian.
 
@@ -97,7 +98,7 @@ round because it reads the low nibble first).
 |---|---|---|
 | `0x11` | `0x02` | `game:u8`, the game mode. Reads back at `0x11 0x03` byte 6. |
 | `0x11` | `0x0A` | `sleepStatus:u8`, `sleep:u8` |
-| `0x11` | `0x0B` | `data:u16` |
+| `0x11` | `0x0B` | reset: `0x01 0x01` resets all buttons, `0xAA 0x00` factory resets active onboard profile |
 | `0x11` | `0x2B` | RGB, same 15 fields as read `0x1b` |
 | `0x11` | `0x40` | `usbDpiIndex:u8`, `gDpiIndex:u8`, `reserved:u8`, `dpi0..5:u16`, `sum:u8` |
 | `0x11` | `0x41` | `usbRate:u8`, `freeRate:u8` |
@@ -106,8 +107,10 @@ round because it reads the low nibble first).
 | `0x11` | `0x58` | `profileIndex:u8` |
 | `0x12` | `0x40` | `0x11 0x40` plus `diff:u8` and `dpiVal0..5:u16` (per-axis DPI) |
 | `0x12` | `0x52` | `buttonIndex:u8`, `_:u8`, `buttonType:u8`, `buttonValue:u24` |
-| `0x12` | `0x55` | macro chunk: `buttonIndex`, `moreData`, `offset:u16`, `length` |
+| `0x12` | `0x55` | macro chunk: `buttonIndex`, `moreData`, `offset:u16`, `length` (first pkt adds `trigger`, `condition:u16`, `time:u16`, `count`) |
+| `0x12` | `0x53` | macro name: `buttonIndex`, `nameSize`, `name:utf8` |
 | `0x12` | `0x57` | the whole config, same layout as read `0x12 0x67` |
+| `0x12` | `0x59` | onboard profile name: `profileIndex`, `name:utf8` |
 | `0x12` | `0x2D` | RGB gradient |
 
 DPI is written as the **raw value** in a `u16`, little-endian. There is no
@@ -139,32 +142,39 @@ list per link. L7 Pro: `pids ["176", "4129", "4128"]`, `dpiMax 26000`,
 
 ## What the hardware taught us
 
-Six things the bundle does not say, found by driving the real mouse.
+Verified on **MCHOSE L7 Pro** (`5253:1020`, wireless ID `00b0`, FW `5.12.2.1`)
+and **MCHOSE K7 Ultra** (`5253:1020` 8K dongle, wireless ID `3837:4150`, mouse
+FW `5.28.5.0`, receiver FW `5.7.6.0`, 42000 DPI PAW3950, 3-step LOD `0.7/1/2 mm`).
 
-**Game mode has its own command.** `0x11 0x02 <mode>` is what moves the `game`
-byte in `0x11 0x03`. The `gameMode` field inside `0x11 0x42` is something else
-and leaves that byte alone, so do not use it.
+**The `sensor` byte (`body[17]`) holds LOD, flags, and 3-tier performance mode.**
+Earlier notes treated bit 0 as device-owned because L7 Pro at 1 mm reports
+`0x01`. Decoding M HUB's `performanceSetting` and checking against a live K7
+Ultra (`sensor = 0x92`) settles the entire byte:
 
-**`0x11 0x42` is not write-only after all.** Its ripple, angle-snap and motion
-sync arguments land in the config block's `sensor` byte (body offset 17) as
-bits 2, 3 and 4. Bit 0 belongs to the mouse and is always set. So the flags can
-be read back, even though there is no read command for them.
+- bits `[1:0]`: LOD wire value (`0` = 0.7 mm on 42K models, `1` = 1 mm, `2` = 2 mm)
+- bit `2` (`0x04`): ripple control
+- bit `3` (`0x08`): angle snapping (line correction)
+- bit `4` (`0x10`): motion sync
+- bits `[7:6]`: performance mode (`00` = 1 Performance, `10` = 2 Esports, `11` = 3 Extreme)
 
-**They do not clear the same way they set.** Sending `0x11 0x42` with zeroes
-leaves the bits standing, and the mouse rejects a config-block write that
-clears `sensor` outright: it answers with the byte it had. Turning one of them
-off needs more than the obvious inverse, which is why this tool still keeps the
-last written set in its own state file.
+**`0x11 0x42` uses tri-state encoding for toggles.** `ripple`, `line`, and
+`motionSync` accept `0` = unchanged, `1` = ON, `2` = OFF (and `gameMode` takes
+`0` = unchanged, `1`/`2`/`3` = mode 1/2/3). Sending `0` previously left bits
+standing because the firmware treats `0` as "do not modify". `rotateOpen = 1`
+and `rotateVal = angle as i8 as u8` (`-30..=30`°) writes sensor rotation directly
+and reads back at `body[49]`.
 
 **Wired is body[1], wireless is body[2].** The vendor's read parser and write
 schema disagree; setting the rate over the dongle moved only body[2], which
 settles it.
 
-**Two bytes of the config block belong to the mouse.** Offset 3, the one the
-vendor schema calls `reserved`, flips between `0x00` and `0x02` on its own
-whenever the active DPI stage changes, and bit 0 of `sensor` (offset 17) is
-always set. Comparing a read-back byte for byte against what was written
-therefore reports a failure on writes that landed perfectly.
+**Offset 3 of the config block belongs to the mouse.** It flips between `0x00`
+and `0x02` on its own whenever the active DPI stage changes, so read-back
+verification skips offset 3.
+
+**`0x12 0x68` profile name replies carry the slot index in byte 0.** Always
+match `payload[0] == requested_slot` because a lagging feature buffer can echo
+the previous slot.
 
 **A config write needs time to commit.** Reading the block straight back after
 `0x12 0x57` returns the old contents often enough to look like a failed write.
@@ -179,6 +189,25 @@ amount of retrying helps.
 bytes while `0x11 0x03` and `0x11 0x06` keep working normally, so it reads like
 a wiped mouse when nothing was lost. Re-selecting the profile with
 `0x11 0x58` brings it straight back.
+
+# MCHOSE MagDock (`3837:1012`)
+
+The magnetic charging dock enumerates separately under vendor `0x3837`, product
+`0x1012`, usage page `0xFF00` (unnumbered 64-byte interrupt IN/OUT reports).
+Frames start with `0xAA` (prefixed with report ID `0x00` on Linux `hidraw` writes):
+
+```
+host   -> 00 AA <cmd> 00 00 00 <paramLen> <params...>  zero padded to 65 bytes
+device <- AA <cmd> <cmdType> <seq> <total> <len> <payload...>
+```
+
+| Cmd | Use | Payload |
+|---|---|---|
+| `7` | get state | `switch:u8`, `mode:u8`, `modeNum:u8`, `speed:u8`, `brightness:u8`, `lightSync:u8`, `rgb:u8[3]`, `sleepSwitch:u8`, `sleepTime:u8`, `ver[4]`, ..., `[29] direction:u8` |
+| `39` | set state | `switch`, `mode` (`0` static, `1` breath, `2` twinkle, `3` cycle, `4` flow), `modeNum` (`5`), `speed` (`5 - ui_speed`, `1` for flow), `brightness` (`0..=4`), `lightSync` (`0`), `r`, `g`, `b`, `direction` (`0` ccw, `1` cw) |
+| `42` | reset | none |
+
+Verified live on `/dev/hidraw16` (FW `0004`).
 
 # The G3 family
 
