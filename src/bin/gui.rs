@@ -21,6 +21,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 
+#[path = "gui/slider.rs"]
+mod slider;
+use slider::EditableSlider;
+
 const RATES: [u32; 6] = [125, 500, 1000, 2000, 4000, 8000];
 
 // Original project palette — intentionally unchanged.
@@ -782,9 +786,7 @@ struct App {
     busy: bool,
     pending: Option<Cmd>,
     tab: Tab,
-    // DPI dragging
-    dragging_dpi_x: Option<u16>,
-    dragging_dpi_y: Option<u16>,
+    // DPI state
     local_split_xy: bool,
     // Buttons tab state
     selected_slot: ButtonSlot,
@@ -798,8 +800,6 @@ struct App {
     macro_file_path: String,
     // Lighting scratch state
     dock_draft: Option<DockState>,
-    // Rotation dragging
-    dragging_rotate: Option<i8>,
     // Other tab state
     rename_buf: [String; ONBOARD_SLOTS],
     new_profile_name: String,
@@ -824,8 +824,6 @@ impl App {
             busy: true,
             pending: None,
             tab: Tab::Performance,
-            dragging_dpi_x: None,
-            dragging_dpi_y: None,
             local_split_xy: false,
             selected_slot: ButtonSlot::Back,
             btn_cat: BtnCat::Mouse,
@@ -836,7 +834,6 @@ impl App {
             macro_steps_text: "tap:F delay:50 tap:G".into(),
             macro_file_path: String::new(),
             dock_draft: None,
-            dragging_rotate: None,
             rename_buf: [String::new(), String::new(), String::new()],
             new_profile_name: String::new(),
             profile_file_path: String::new(),
@@ -1377,7 +1374,7 @@ impl App {
             ui.add_space(14.0);
 
             let stage = (self.state.stage as usize).min(DPI_STAGES - 1);
-            let mut x_val = self.dragging_dpi_x.unwrap_or(self.state.dpi[stage]);
+            let mut x_val = self.state.dpi[stage];
             let range = self.state.dpi_min..=self.state.dpi_max;
             let split = self.local_split_xy && self.state.supports_xy;
 
@@ -1387,59 +1384,43 @@ impl App {
                         .color(MUTED)
                         .size(12.0),
                 );
-                let r = ui.add(
-                    egui::Slider::new(&mut x_val, range.clone())
-                        .logarithmic(true)
-                        .show_value(false)
-                        .trailing_fill(true),
-                );
-                if r.dragged() {
-                    self.dragging_dpi_x = Some(x_val - x_val % 50);
-                }
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    self.dragging_dpi_x = None;
-                    let snapped =
-                        (x_val - x_val % 50).clamp(self.state.dpi_min, self.state.dpi_max);
+                if EditableSlider::new("dpi_x", &mut x_val, range.clone())
+                    .step(50.0)
+                    .logarithmic(true)
+                    .suffix(" dpi")
+                    .readout_width(76.0)
+                    .show(ui)
+                {
                     let y = if split {
                         self.state.dpi_y[stage]
                     } else {
-                        snapped
+                        x_val
                     };
-                    self.send(Cmd::DpiXy {
-                        stage,
-                        x: snapped,
-                        y,
-                    });
+                    self.send(Cmd::DpiXy { stage, x: x_val, y });
                 }
             });
 
             if split {
-                let mut y_val = self.dragging_dpi_y.unwrap_or(self.state.dpi_y[stage]);
+                let mut y_val = self.state.dpi_y[stage];
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Y").color(MUTED).size(12.0));
-                    let r = ui.add(
-                        egui::Slider::new(&mut y_val, range)
-                            .logarithmic(true)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    );
-                    if r.dragged() {
-                        self.dragging_dpi_y = Some(y_val - y_val % 50);
-                    }
-                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                        self.dragging_dpi_y = None;
-                        let snapped =
-                            (y_val - y_val % 50).clamp(self.state.dpi_min, self.state.dpi_max);
+                    if EditableSlider::new("dpi_y", &mut y_val, range)
+                        .step(50.0)
+                        .logarithmic(true)
+                        .suffix(" dpi")
+                        .readout_width(76.0)
+                        .show(ui)
+                    {
                         self.send(Cmd::DpiXy {
                             stage,
                             x: self.state.dpi[stage],
-                            y: snapped,
+                            y: y_val,
                         });
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{} / {}", x_val, self.dragging_dpi_y.unwrap_or(self.state.dpi_y[stage])))
+                        RichText::new(format!("{x_val} / {y_val}"))
                             .color(HOT)
                             .size(30.0),
                     );
@@ -1472,6 +1453,7 @@ impl App {
         if let Some(mut d) = self.dock_draft.clone() {
             section(ui, &format!("MCHOSE MagDock (FW {})", d.firmware));
             card(ui, |ui| {
+                ui.push_id("magdock", |ui| {
                 let mut changed = false;
                 let mut enabled = d.enabled;
                 row(ui, "Lighting", |ui| dot(ui, &mut enabled));
@@ -1495,8 +1477,7 @@ impl App {
 
                 ui.add_space(6.0);
                 let mut b = d.brightness;
-                let b_text = format!("{b}/5");
-                if slider_row(ui, "Brightness", &mut b, 1..=5, &b_text) {
+                if slider_row(ui, "Brightness", &mut b, 1..=5, "/5") {
                     d.brightness = b;
                     d.enabled = true;
                     changed = true;
@@ -1504,8 +1485,7 @@ impl App {
 
                 if d.mode.uses_speed() {
                     let mut sp = d.speed;
-                    let sp_text = format!("{sp}/5");
-                    if slider_row(ui, "Speed", &mut sp, 1..=5, &sp_text) {
+                    if slider_row(ui, "Speed", &mut sp, 1..=5, "/5") {
                         d.speed = sp;
                         changed = true;
                     }
@@ -1578,6 +1558,7 @@ impl App {
                     self.dock_draft = Some(d.clone());
                     self.send(Cmd::DockWrite(d));
                 }
+                });
             });
             ui.add_space(8.0);
         }
@@ -1585,6 +1566,7 @@ impl App {
         if let Some(mut l) = self.state.mouse_light.clone() {
             section(ui, "Wired dock RGB");
             card(ui, |ui| {
+                ui.push_id("wired_dock", |ui| {
                 let mut changed = false;
                 let mut enabled = l.enable;
                 row(ui, "Lighting", |ui| dot(ui, &mut enabled));
@@ -1608,16 +1590,14 @@ impl App {
                         }
                     });
                 let mut b = l.brightness;
-                let b_text = format!("{b}%");
-                if slider_row(ui, "Brightness", &mut b, 0..=100, &b_text) {
+                if slider_row(ui, "Brightness", &mut b, 0..=100, "%") {
                     l.brightness = b;
                     l.enable = b > 0;
                     changed = true;
                 }
                 if matches!(l.id, 3 | 5) {
                     let mut sp = l.speed;
-                    let sp_text = format!("{sp}/2");
-                    if slider_row(ui, "Speed", &mut sp, 0..=2, &sp_text) {
+                    if slider_row(ui, "Speed", &mut sp, 0..=2, "/2") {
                         l.speed = sp;
                         changed = true;
                     }
@@ -1644,6 +1624,7 @@ impl App {
                 if changed {
                     self.send(Cmd::MouseLightWrite(l));
                 }
+                });
             });
         }
     }
@@ -1723,27 +1704,17 @@ impl App {
             }
 
             if self.state.family == Family::L7 {
-                let mut deg = self.dragging_rotate.unwrap_or(self.state.rotate_deg);
-                let readout = format!("{deg}°");
+                let mut deg = self.state.rotate_deg;
                 row(ui, "Sensor rotation", |ui| {
                     if chip(ui, "0°", deg == 0, 36.0).clicked() && self.state.rotate_deg != 0 {
-                        self.dragging_rotate = None;
                         self.send(Cmd::Rotate(0));
                     }
-                    ui.add_sized(
-                        Vec2::new(36.0, 20.0),
-                        egui::Label::new(RichText::new(readout).color(MUTED).size(12.0)),
-                    );
-                    let r = ui.add(
-                        egui::Slider::new(&mut deg, -30..=30i8)
-                            .show_value(false)
-                            .trailing_fill(false),
-                    );
-                    if r.dragged() {
-                        self.dragging_rotate = Some(deg);
-                    }
-                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                        self.dragging_rotate = None;
+                    if EditableSlider::new("sensor_rotation", &mut deg, -30..=30i8)
+                        .trailing_fill(false)
+                        .suffix("°")
+                        .readout_width(48.0)
+                        .show(ui)
+                    {
                         self.send(Cmd::Rotate(deg));
                     }
                 });
@@ -1754,19 +1725,20 @@ impl App {
         section(ui, "Buttons and power");
         card(ui, |ui| {
             let mut debounce = self.state.debounce;
-            let debounce_text = format!("{debounce} ms");
-            if slider_row(ui, "Debounce", &mut debounce, 0..=30, &debounce_text) {
+            if slider_row(ui, "Debounce", &mut debounce, 0..=30, " ms") {
                 self.send(Cmd::Debounce(debounce));
             }
 
             let mut sleep = self.state.sleep;
-            let sleep_text = if sleep == 0 {
-                "off".to_string()
-            } else {
-                format!("{sleep} min")
-            };
             let sleep_range = if self.state.family == Family::V3 { 0..=60 } else { 0..=100 };
-            if slider_row(ui, "Sleep", &mut sleep, sleep_range, &sleep_text) {
+            if slider_row_with(
+                ui,
+                "Sleep",
+                EditableSlider::new("sleep", &mut sleep, sleep_range)
+                    .suffix(" min")
+                    .zero_text("off")
+                    .readout_width(58.0),
+            ) {
                 self.send(Cmd::Sleep(sleep));
             }
         });
@@ -2030,26 +2002,22 @@ fn dot(ui: &mut egui::Ui, value: &mut bool) -> bool {
     response.clicked()
 }
 
-fn slider_row(
+fn slider_row<T: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     label: &str,
-    value: &mut u8,
-    range: std::ops::RangeInclusive<u8>,
-    readout: &str,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    suffix: &str,
 ) -> bool {
-    row(ui, label, |ui| {
-        ui.add_sized(
-            Vec2::new(46.0, 20.0),
-            egui::Label::new(RichText::new(readout).color(MUTED).size(12.0)),
-        );
-        ui.add_space(2.0);
-        let r = ui.add(
-            egui::Slider::new(value, range)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        r.drag_stopped() || (r.changed() && !r.dragged())
-    })
+    slider_row_with(ui, label, EditableSlider::new(label, value, range).suffix(suffix))
+}
+
+fn slider_row_with<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    label: &str,
+    slider: EditableSlider<'_, T>,
+) -> bool {
+    row(ui, label, |ui| slider.show(ui))
 }
 
 fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
