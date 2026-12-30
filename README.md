@@ -11,7 +11,7 @@ debounce and sleep, from a CLI or a small window. No vendor driver, no browser.
 independent Linux port of settings the vendor only ships for Windows and a web
 page.*
 
-<img src="docs/window.png" width="360" alt="The mchose-linux window: preset row, six DPI stages, report rate, sensor settings, debounce and sleep">
+<img src="docs/window.png" width="360" alt="The mchose-linux window showing a connected MCHOSE K7 Ultra: onboard profile strip, Buttons, DPI, Lighting, Performance and Other tabs, presets, performance mode, report rate, sensor settings, debounce and sleep">
 <img src="docs/cli.png" width="360" alt="mchose info, mchose show and mchose preset in a terminal, reporting a real MCHOSE L7 Pro">
 
 </div>
@@ -37,9 +37,11 @@ plus the collection rather than a hard-coded model list. That covers, at least:
 **A7 V2** · **K7 Ultra** · **AX5** · **A5**
 
 Developed and verified on an **MCHOSE L7 Pro** (`5253:1020`, 8 kHz dongle,
-26000 DPI, firmware 5.12.2.1). Other models use the same frame and should work;
-if yours does not, open an issue with the output of `mchose devices` and
-`mchose log`.
+26000 DPI, firmware 5.12.2.1) and an **MCHOSE K7 Ultra** (`5253:1020` 8 kHz
+dongle / internal `3837:4150`, 42000 DPI, 0.7/1/2 mm LOD, firmware 5.28.5.0 /
+receiver 5.7.6.0) with **MCHOSE MagDock** (`3837:1012`, firmware 0004). Other
+models use the same frame and should work; if yours does not, open an issue
+with the output of `mchose devices` and `mchose log`.
 
 **The G3 family** (G3 V2 `3837:418c` / `3837:4245` dongle, G3 V2 Pro, G3 A,
 A7e) speaks a second protocol: 64-byte frames on the interrupt pipes instead
@@ -75,24 +77,45 @@ and installs a udev rule (one `sudo`). The rule is what makes the mouse's hidraw
 node readable by your user. Without it nothing works, and the M HUB web page
 fails silently too, which is worth knowing on its own.
 
-Rust and `cargo` are the only build requirements. At runtime the CLI depends on
-`libc` and nothing else: no `hidapi`, no `libusb`, no daemon, no root.
+Rust and `cargo` are the only build requirements. At runtime the CLI has no C
+dependencies beyond `libc`: no `hidapi`, no `libusb`, no daemon, no root.
 
 ## Use
 
 ```sh
-mchose info                    # model, firmware, battery, link
-mchose show                    # DPI stages, report rate, debounce, sleep
-mchose dpi 1600                # set the active stage
+mchose info                    # model, firmware, battery, link, dock
+mchose show                    # DPI stages, rate, sensor, buttons, sleep
+mchose dpi 1600                # set the active stage (up to model max)
+mchose dpi 1600 --y 1200       # independent X/Y DPI
+mchose dpi --count 4           # enabled DPI stage count (1-6)
 mchose dpi --list 400,800,1600,3200,6400,26000
+mchose dpi reset               # restore factory DPI ladder
 mchose stage 2                 # switch the active stage
 mchose rate 8000               # 125 500 1000 2000 4000 8000
-mchose lod 1                   # lift-off distance in mm
+mchose lod 0.7                 # lift-off distance (0.7/1/2 mm on 42K models)
 mchose motion-sync on
+mchose ripple off
+mchose angle-snap off
+mchose game-mode 2             # 1 performance, 2 esports, 3 extreme
+mchose rotate -5               # sensor rotation (-30..30 deg)
 mchose debounce 3
 mchose sleep 0                 # 0 disables sleep
+mchose button                  # show button mappings
+mchose button set back key:Ctrl+C
+mchose button reset all
+mchose macro create reload --mode once tap:R delay:50 tap:Q
+mchose macro bind forward reload
+mchose light                   # MagDock / wired dock RGB status
+mchose light mode static
+mchose light color '#783ECD'
+mchose light battery           # map mouse battery 0-100% (red -> green, breath red <10%)
+mchose light battery --watch 60 # keep MagDock LED synced (e.g. from a user systemd unit)
+mchose profile                 # list onboard slots & local JSON profiles
+mchose profile save mine
+mchose profile load mine --slot 1
 mchose backup                  # save the config block
 mchose restore <file>
+mchose factory-reset --yes
 mchose log                     # every frame sent and received
 ```
 
@@ -101,10 +124,58 @@ the mouse. A command that could not is an error, never a silent no-op. The first
 write of any kind saves the mouse's original configuration to
 `~/.local/state/mchose/config.original.bin`, once, so there is always a way back.
 
+`mchose light battery` works across all three mouse families (L7, G3, V3) and
+updates the MagDock LED only when the color or mode actually changes; add
+`--low <pct>` (default `10`), `--brightness <1-5>`, `--off-when-offline`, or
+`--watch [secs]` (foreground loop suitable for a `systemd --user` service or
+timer).
+
+### Automatic MagDock battery LED (systemd user timer)
+
+To keep the MagDock LED synced without running a resident daemon or leaving
+`mchose-gui` open, create a oneshot `systemd --user` service and timer. The
+timer wakes briefly every 2 minutes and skips USB writes whenever the LED color
+and mode have not changed.
+
+`~/.config/systemd/user/mchose-battery-led.service`:
+
+```ini
+[Unit]
+Description=Sync MCHOSE MagDock LED with mouse battery level
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/mchose light battery
+```
+
+`~/.config/systemd/user/mchose-battery-led.timer`:
+
+```ini
+[Unit]
+Description=Periodically sync MCHOSE MagDock LED with mouse battery level
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=2min
+Unit=mchose-battery-led.service
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable and start the timer:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now mchose-battery-led.timer
+```
+
 `mchose-gui`, or **Mouse** in your application launcher, is the same thing in one
-window. Everything applies as you touch it and the mouse is read back
-afterwards, so what is on screen is what the mouse holds, never what was asked
-for.
+window with an onboard profile switcher and five tabs (**Buttons**, **DPI**,
+**Lighting**, **Performance**, and **Other**; tabs without hardware support
+are hidden automatically on G3/V3 devices or when no RGB dock is connected).
+Everything applies as you touch it and the mouse is read back afterwards, so
+what is on screen is what the mouse holds, never what was asked for.
 
 ## Presets
 

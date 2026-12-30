@@ -80,29 +80,80 @@ pub fn get(name: &str) -> Option<Preset> {
     all().get(&name.to_lowercase()).copied()
 }
 
-/// Apply the whole preset. The block-borne settings go in one write; rate,
-/// flags and game mode have their own commands and cannot be folded in.
+/// Convert a preset's `game_mode` to the `0x11 0x42` argument.
+/// Legacy `presets.conf` files may contain `game_mode = 0`; returning `None`
+/// leaves game mode unchanged so read-back does not fail against `1..=3`.
+pub fn game_mode_arg(mode: u8, max_game_mode: u8) -> Option<u8> {
+    (1..=3)
+        .contains(&mode)
+        .then(|| mode.min(max_game_mode.clamp(1, 3)))
+}
+
+impl Preset {
+    /// Returns true when `live` matches this preset for a device whose firmware
+    /// supports game modes `1..=max_game_mode`.
+    pub fn matches_live(&self, live: &Preset, max_game_mode: u8) -> bool {
+        let gm_ok = game_mode_arg(self.game_mode, max_game_mode)
+            .is_none_or(|want| live.game_mode == want);
+        self.stage == live.stage
+            && self.dpi == live.dpi
+            && self.rate_hz == live.rate_hz
+            && self.lod == live.lod
+            && self.motion_sync == live.motion_sync
+            && self.ripple == live.ripple
+            && self.angle_snap == live.angle_snap
+            && self.debounce_ms == live.debounce_ms
+            && self.sleep_min == live.sleep_min
+            && gm_ok
+    }
+}
+
+/// Apply the whole preset. The block-borne settings go in one write; rate
+/// and sensor settings have their own commands and cannot be folded in.
 pub fn apply(dev: &HidRaw, p: &Preset) -> io::Result<()> {
-    logln!("preset: applying {p:?}");
+    let max_game_mode = match proto::identity(dev) {
+        Ok(id) => {
+            let spec = proto::model_spec(id.pid, "");
+            let fw = proto::version_string(dev).unwrap_or_default();
+            spec.max_game_mode(&fw)
+        }
+        Err(_) => 3,
+    };
+    apply_with_max_game_mode(dev, p, max_game_mode)
+}
+
+/// Apply the whole preset, clamping `game_mode` to `1..=max_game_mode` and
+/// leaving it unchanged when `p.game_mode` is outside `1..=3` (e.g. legacy `0`).
+pub fn apply_with_max_game_mode(
+    dev: &HidRaw,
+    p: &Preset,
+    max_game_mode: u8,
+) -> io::Result<()> {
+    logln!("preset: applying {p:?} (max_game_mode={max_game_mode})");
     let stage = (p.stage as usize).min(DPI_STAGES - 1);
 
-    // Everything the config block carries goes in a single write, then the
-    // three settings that have their own commands. One read, one block write,
-    // one confirm: applying a preset used to take fifteen exchanges and choke
-    // the mouse.
     let mut c = Config::read(dev)?;
     c.set_dpi(stage, p.dpi);
     c.set_dpi_stage(stage as u8);
     c.set_debounce_ms(p.debounce_ms);
     c.set_sleep_minutes(p.sleep_min);
     c.write(dev)?;
-    let after = proto::confirm(dev, &c)?;
+    let _after = proto::confirm(dev, &c)?;
 
     if let Some(index) = proto::rate_index(p.rate_hz) {
         proto::set_report_rate(dev, index, index)?;
     }
-    proto::set_flags_from(dev, &after, p.lod, p.ripple, p.angle_snap, p.motion_sync)?;
-    proto::set_game_mode(dev, p.game_mode)?;
+    // Preset lod 0/1 maps to wire 1 (1 mm) / 2 (2 mm) across both 2-step and 3-step models.
+    let lod_wire = if p.lod == 0 { 1 } else { 2 };
+    proto::set_sensor_settings(
+        dev,
+        lod_wire,
+        Some(p.ripple),
+        Some(p.angle_snap),
+        Some(p.motion_sync),
+        game_mode_arg(p.game_mode, max_game_mode),
+        None,
+    )?;
     Ok(())
 }
 
@@ -111,17 +162,18 @@ pub fn current(dev: &HidRaw) -> io::Result<Preset> {
     let c = Config::read(dev)?;
     let (ripple, angle_snap, motion_sync) = c.perf_flags();
     let stage = c.wireless_dpi_stage().min(DPI_STAGES as u8 - 1);
+    let lod = if c.lod_wire() == 2 { 1 } else { 0 };
     Ok(Preset {
         stage,
         dpi: c.dpi(stage as usize),
         rate_hz: proto::rate_hz(c.wireless_rate_index()).unwrap_or(0),
-        lod: crate::proto::stored_lod(),
+        lod,
         motion_sync,
         ripple,
         angle_snap,
         debounce_ms: c.debounce_ms(),
         sleep_min: c.sleep_minutes(),
-        game_mode: proto::basics(dev).map(|b| b.3).unwrap_or(0),
+        game_mode: c.sensor_game_mode(),
     })
 }
 
@@ -137,10 +189,14 @@ pub fn path() -> PathBuf {
 }
 
 fn load_saved() -> BTreeMap<String, Preset> {
-    let mut out = BTreeMap::new();
     let Ok(text) = std::fs::read_to_string(path()) else {
-        return out;
+        return BTreeMap::new();
     };
+    parse_presets(&text)
+}
+
+fn parse_presets(text: &str) -> BTreeMap<String, Preset> {
+    let mut out = BTreeMap::new();
     let mut name: Option<String> = None;
     let mut fields: BTreeMap<String, i64> = BTreeMap::new();
     let mut flush = |name: &mut Option<String>, fields: &mut BTreeMap<String, i64>| {
@@ -208,5 +264,23 @@ mod tests {
         for (name, preset) in builtin() {
             assert!(preset.sleep_min > 0, "{name} disables automatic sleep");
         }
+    }
+
+    #[test]
+    fn legacy_game_mode_zero_is_unchanged() {
+        assert_eq!(game_mode_arg(0, 3), None);
+        assert_eq!(game_mode_arg(4, 3), None);
+        assert_eq!(game_mode_arg(3, 2), Some(2));
+        assert_eq!(game_mode_arg(3, 3), Some(3));
+        assert_eq!(game_mode_arg(1, 2), Some(1));
+
+        let saved = parse_presets(
+            "[old]\nstage=1\ndpi=800\nrate=1000\nlod=0\ndebounce=3\nsleep=5\ngame_mode=0\n",
+        );
+        let old = saved["old"];
+        assert_eq!(old.game_mode, 0);
+        assert!(old.matches_live(&CS, 3));
+        assert!(CS.matches_live(&Preset { game_mode: 2, ..CS }, 2));
+        assert!(!CS.matches_live(&Preset { game_mode: 1, ..CS }, 2));
     }
 }
