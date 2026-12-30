@@ -1002,11 +1002,7 @@ pub fn build_macro_packets(button_index: u8, m: &Macro) -> Result<Vec<(usize, Ve
             let chunk = &events[pos..chunk_end];
             let more = if chunk_end < events.len() { 1 } else { 0 };
             let offset = (58 * pkt_idx).to_le_bytes();
-            let length = if more == 0 {
-                (events.len().saturating_sub(58 * pkt_idx as usize) + 6).min(64) as u8
-            } else {
-                58
-            };
+            let length = chunk.len() as u8;
             let mut pkt = Vec::with_capacity(6 + chunk.len());
             pkt.extend_from_slice(&[0x55, button_index, more, offset[0], offset[1], length]);
             pkt.extend_from_slice(chunk);
@@ -1340,5 +1336,40 @@ mod tests {
         assert_eq!(pkts[1].0, 6);
         assert_eq!(pkts[1].1.len(), 6 + 12);
         assert_eq!(pkts[1].1[2], 0); // last packet
+        assert_eq!(pkts[1].1[5], 12); // chunk length
+
+        // 14 steps = 56 event bytes (events.len() < 58 * 1 -> trailing chunk = 4 bytes)
+        let steps_14: Vec<MacroStep> = (0..7)
+            .flat_map(|_| [MacroStep::KeyDown("C".into()), MacroStep::KeyUp("C".into())])
+            .collect();
+        let m14 = Macro {
+            name: "m14".into(),
+            mode: MacroMode::Once,
+            steps: steps_14,
+        };
+        let pkts14 = build_macro_packets(4, &m14).unwrap();
+        assert_eq!(pkts14.len(), 2);
+        assert_eq!(pkts14[1].1[2], 0);
+        assert_eq!(u16::from_le_bytes([pkts14[1].1[3], pkts14[1].1[4]]), 58);
+        assert_eq!(pkts14[1].1[5], 4);
+        assert_eq!(pkts14[1].1.len(), 6 + 4);
+
+        // 28 steps = 112 event bytes (events.len() < 58 * 2 -> trailing chunk = 2 bytes)
+        let steps_28: Vec<MacroStep> = (0..14)
+            .flat_map(|_| [MacroStep::KeyDown("D".into()), MacroStep::KeyUp("D".into())])
+            .collect();
+        let m28 = Macro {
+            name: "m28".into(),
+            mode: MacroMode::Once,
+            steps: steps_28,
+        };
+        let pkts28 = build_macro_packets(4, &m28).unwrap();
+        assert_eq!(pkts28.len(), 3);
+        assert_eq!(pkts28[1].1[2], 1);
+        assert_eq!(pkts28[1].1[5], 58);
+        assert_eq!(pkts28[2].1[2], 0);
+        assert_eq!(u16::from_le_bytes([pkts28[2].1[3], pkts28[2].1[4]]), 116);
+        assert_eq!(pkts28[2].1[5], 2);
+        assert_eq!(pkts28[2].1.len(), 6 + 2);
     }
 }

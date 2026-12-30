@@ -96,7 +96,7 @@ round because it reads the low nibble first).
 
 | Report | Cmd | Schema |
 |---|---|---|
-| `0x11` | `0x02` | `game:u8`, the game mode. Reads back at `0x11 0x03` byte 6. |
+| `0x11` | `0x02` | `game:u8`. M HUB only sends `game=0` as a reset before config reads/writes; performance/esports mode selection uses `0x11 0x42` (`gameMode`). |
 | `0x11` | `0x0A` | `sleepStatus:u8`, `sleep:u8` |
 | `0x11` | `0x0B` | reset: `0x01 0x01` resets all buttons, `0xAA 0x00` factory resets active onboard profile |
 | `0x11` | `0x2B` | RGB, same 15 fields as read `0x1b` |
@@ -131,8 +131,8 @@ on Bluetooth.
 
 ## LOD
 
-`lod` in `0x11 0x42` is an index into the model's list. L7 Pro: `0 -> 1 mm`,
-`1 -> 2 mm`. The 42000 DPI models start at 0.7 mm instead.
+`lod` in `0x11 0x42` uses wire values: `0 -> 0.7 mm` (42000 DPI models),
+`1 -> 1 mm`, `2 -> 2 mm`.
 
 ## Model table
 
@@ -156,6 +156,14 @@ Ultra (`sensor = 0x92`) settles the entire byte:
 - bit `3` (`0x08`): angle snapping (line correction)
 - bit `4` (`0x10`): motion sync
 - bits `[7:6]`: performance mode (`00` = 1 Performance, `10` = 2 Esports, `11` = 3 Extreme)
+
+**3-tier performance mode is firmware-gated (`modeSelectVersion`).** M HUB uses
+`0x11 0x42` (`gameMode`) on all L7-family mice, never `0x11 0x02`. Ultra models
+and AX5 V2 always expose all 3 modes (`1`/`2`/`3`). Non-Ultra models expose
+mode `3` (Extreme, bits `[7:6] = 11`) only starting from the firmware threshold
+in M HUB's `modeSelectVersion` table (e.g. L7 Pro requires `>= 5.12.4.4`); below
+that version (including L7 Pro `5.12.2.1`), only modes `1` and `2` are used
+(bit `7`).
 
 **`0x11 0x42` uses tri-state encoding for toggles.** `ripple`, `line`, and
 `motionSync` accept `0` = unchanged, `1` = ON, `2` = OFF (and `gameMode` takes

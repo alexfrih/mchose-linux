@@ -221,6 +221,12 @@ impl LodSteps {
         }
     }
 
+    /// Normalize any wire LOD byte to the closest wire value supported by this sensor.
+    /// E.g., `0` (0.7 mm from a 42K profile) becomes `1` (1 mm) on 26K (`LodSteps::Two`).
+    pub fn normalize_wire(self, wire: u8) -> u8 {
+        self.index_to_wire(self.wire_to_index(wire))
+    }
+
     pub fn parse_mm(self, s: &str) -> Result<u8, String> {
         let cleaned = s.trim().trim_end_matches("mm").trim();
         match (self, cleaned) {
@@ -236,13 +242,37 @@ impl LodSteps {
     }
 }
 
+/// Returns true when dotted numeric version `current >= minimum`.
+/// Empty or non-numeric `current` returns `false`.
+pub fn version_ge(current: &str, minimum: &str) -> bool {
+    let cur: Vec<u32> = current.trim().split('.').filter_map(|p| p.parse().ok()).collect();
+    if cur.is_empty() {
+        return false;
+    }
+    let min: Vec<u32> = minimum.trim().split('.').filter_map(|p| p.parse().ok()).collect();
+    let n = cur.len().max(min.len());
+    for i in 0..n {
+        let c = cur.get(i).copied().unwrap_or(0);
+        let m = min.get(i).copied().unwrap_or(0);
+        if c > m {
+            return true;
+        }
+        if c < m {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct L7ModelSpec {
     pub name: &'static str,
     pub dpi_max: u16,
     pub rates: &'static [u32],
     pub lod: LodSteps,
-    pub three_game_modes: bool,
+    /// Minimum mouse firmware version required for 3-tier game mode (mode 3 / Extreme),
+    /// from M HUB's `modeSelectVersion` table. `None` means always supported.
+    pub min_three_mode_fw: Option<&'static str>,
     pub default_dpi: [u16; DPI_STAGES],
 }
 
@@ -250,6 +280,25 @@ impl L7ModelSpec {
     pub fn has_mouse_dock_rgb(pid: u16, usb_pid: u16) -> bool {
         // K7 Ultra exposes native 0x11 0x1B/0x2B lighting on its wired dock (3837:1001).
         (pid == 0x1001) || (usb_pid == 0x1001)
+    }
+
+    pub fn supports_three_game_modes(&self, fw: &str) -> bool {
+        match self.min_three_mode_fw {
+            None => true,
+            Some(min_fw) => version_ge(fw, min_fw),
+        }
+    }
+
+    pub fn max_game_mode(&self, fw: &str) -> u8 {
+        if self.supports_three_game_modes(fw) {
+            3
+        } else {
+            2
+        }
+    }
+
+    pub fn clamp_game_mode(&self, fw: &str, mode: u8) -> u8 {
+        mode.clamp(1, self.max_game_mode(fw))
     }
 }
 
@@ -261,14 +310,14 @@ pub fn model_spec(pid: u16, usb_name: &str) -> L7ModelSpec {
         dpi_max: u16,
         rates: &'static [u32],
         lod: LodSteps,
-        three_game_modes: bool,
+        min_three_mode_fw: Option<&'static str>,
     ) -> L7ModelSpec {
         L7ModelSpec {
             name,
             dpi_max,
             rates,
             lod,
-            three_game_modes,
+            min_three_mode_fw,
             default_dpi: if dpi_max >= 42000 {
                 DEFAULT_DPI_42K
             } else {
@@ -278,36 +327,36 @@ pub fn model_spec(pid: u16, usb_name: &str) -> L7ModelSpec {
     }
 
     match pid {
-        0x4150 | 0x1001 => spec("MCHOSE K7 Ultra", 42000, &RATES_8K, LodSteps::Three, true),
-        0x00b0 => spec("MCHOSE L7 Pro", 26000, &RATES_8K, LodSteps::Two, true),
-        0x4015 => spec("MCHOSE L7 Pro+", 26000, &RATES_8K, LodSteps::Two, true),
-        0x00b1 => spec("MCHOSE L7 Ultra", 42000, &RATES_8K, LodSteps::Three, true),
-        0x4016 => spec("MCHOSE L7 Ultra+", 42000, &RATES_8K, LodSteps::Three, true),
-        0x00c0 => spec("MCHOSE L7", 26000, &RATES_8K, LodSteps::Two, true),
-        0x0020 => spec("MCHOSE M7", 26000, &RATES_8K, LodSteps::Two, true),
-        0x0030 => spec("MCHOSE M7 Pro", 26000, &RATES_8K, LodSteps::Two, true),
-        0x0031 => spec("MCHOSE M7 Ultra", 42000, &RATES_8K, LodSteps::Three, true),
-        0x0070 => spec("MCHOSE A7", 26000, &RATES_8K, LodSteps::Two, true),
-        0x0010 => spec("MCHOSE A7 Pro", 26000, &RATES_8K, LodSteps::Two, true),
-        0x0011 => spec("MCHOSE A7 Ultra", 42000, &RATES_8K, LodSteps::Three, true),
-        0x4110 => spec("MCHOSE A7 Ultra (RE)", 42000, &RATES_8K, LodSteps::Three, true),
-        0x4018 => spec("MCHOSE A7 V2 Pro", 26000, &RATES_8K, LodSteps::Two, true),
-        0x4023 => spec("MCHOSE A7 V2 Pro+", 26000, &RATES_8K, LodSteps::Two, true),
-        0x4019 => spec("MCHOSE A7 V2 Ultra", 42000, &RATES_8K, LodSteps::Three, true),
-        0x4021 => spec("MCHOSE A7 V2 Ultra+", 42000, &RATES_8K, LodSteps::Three, true),
-        0x4011 => spec("MCHOSE A7X Ultra", 42000, &RATES_8K, LodSteps::Three, true),
-        0x4010 | 0x00a1 => spec("MCHOSE AX5 V2", 42000, &RATES_8K, LodSteps::Three, true),
-        0x1101 | 0x1102 => spec("MCHOSE A5 V2 Ultra", 26000, &RATES_8K, LodSteps::Two, true),
+        0x4150 | 0x1001 => spec("MCHOSE K7 Ultra", 42000, &RATES_8K, LodSteps::Three, None),
+        0x00b0 => spec("MCHOSE L7 Pro", 26000, &RATES_8K, LodSteps::Two, Some("5.12.4.4")),
+        0x4015 => spec("MCHOSE L7 Pro+", 26000, &RATES_8K, LodSteps::Two, Some("5.32.4.4")),
+        0x00b1 => spec("MCHOSE L7 Ultra", 42000, &RATES_8K, LodSteps::Three, None),
+        0x4016 => spec("MCHOSE L7 Ultra+", 42000, &RATES_8K, LodSteps::Three, None),
+        0x00c0 => spec("MCHOSE L7", 26000, &RATES_8K, LodSteps::Two, Some("5.16.4.4")),
+        0x0020 => spec("MCHOSE M7", 26000, &RATES_8K, LodSteps::Two, Some("5.10.6.4")),
+        0x0030 => spec("MCHOSE M7 Pro", 26000, &RATES_8K, LodSteps::Two, Some("5.8.6.4")),
+        0x0031 => spec("MCHOSE M7 Ultra", 42000, &RATES_8K, LodSteps::Three, None),
+        0x0070 => spec("MCHOSE A7", 26000, &RATES_8K, LodSteps::Two, Some("5.6.6.4")),
+        0x0010 => spec("MCHOSE A7 Pro", 26000, &RATES_8K, LodSteps::Two, Some("5.4.6.4")),
+        0x0011 => spec("MCHOSE A7 Ultra", 42000, &RATES_8K, LodSteps::Three, None),
+        0x4110 => spec("MCHOSE A7 Ultra (RE)", 42000, &RATES_8K, LodSteps::Three, None),
+        0x4018 => spec("MCHOSE A7 V2 Pro", 26000, &RATES_8K, LodSteps::Two, Some("5.42.1.4")),
+        0x4023 => spec("MCHOSE A7 V2 Pro+", 26000, &RATES_8K, LodSteps::Two, Some("5.48.1.4")),
+        0x4019 => spec("MCHOSE A7 V2 Ultra", 42000, &RATES_8K, LodSteps::Three, None),
+        0x4021 => spec("MCHOSE A7 V2 Ultra+", 42000, &RATES_8K, LodSteps::Three, None),
+        0x4011 => spec("MCHOSE A7X Ultra", 42000, &RATES_8K, LodSteps::Three, None),
+        0x4010 | 0x00a1 => spec("MCHOSE AX5 V2", 42000, &RATES_8K, LodSteps::Three, None),
+        0x1101 | 0x1102 => spec("MCHOSE A5 V2 Ultra", 26000, &RATES_8K, LodSteps::Two, None),
         _ => {
             let lower = usb_name.to_lowercase();
             let ultra_42k = (lower.contains("ultra") && !lower.contains("a5 v2 ultra") && !lower.contains("g3 ultra"))
                 || lower.contains("ax5 v2");
             if lower.contains("k7 ultra") {
-                spec("MCHOSE K7 Ultra", 42000, &RATES_8K, LodSteps::Three, true)
+                spec("MCHOSE K7 Ultra", 42000, &RATES_8K, LodSteps::Three, None)
             } else if ultra_42k {
-                spec("MCHOSE Mouse", 42000, &RATES_8K, LodSteps::Three, true)
+                spec("MCHOSE Mouse", 42000, &RATES_8K, LodSteps::Three, None)
             } else {
-                spec("MCHOSE Mouse", 26000, &RATES_8K, LodSteps::Two, true)
+                spec("MCHOSE Mouse", 26000, &RATES_8K, LodSteps::Two, None)
             }
         }
     }
@@ -1149,5 +1198,37 @@ mod tests {
         assert_eq!(clean_profile_name("FPS$1$abc123"), "FPS");
         assert_eq!(clean_profile_name("Work$0$42"), "Work");
         assert_eq!(clean_profile_name("默认板载"), "默认板载");
+    }
+
+    #[test]
+    fn lod_normalize_wire_clamps_42k_to_26k() {
+        assert_eq!(LodSteps::Two.normalize_wire(0), 1);
+        assert_eq!(LodSteps::Two.normalize_wire(1), 1);
+        assert_eq!(LodSteps::Two.normalize_wire(2), 2);
+        assert_eq!(LodSteps::Two.normalize_wire(99), 1);
+
+        assert_eq!(LodSteps::Three.normalize_wire(0), 0);
+        assert_eq!(LodSteps::Three.normalize_wire(1), 1);
+        assert_eq!(LodSteps::Three.normalize_wire(2), 2);
+        assert_eq!(LodSteps::Three.normalize_wire(99), 1);
+    }
+
+    #[test]
+    fn three_game_mode_firmware_gating() {
+        let l7_pro = model_spec(0x00b0, "MCHOSE L7 Pro");
+        assert!(!l7_pro.supports_three_game_modes("5.12.2.1"));
+        assert_eq!(l7_pro.max_game_mode("5.12.2.1"), 2);
+        assert_eq!(l7_pro.clamp_game_mode("5.12.2.1", 3), 2);
+        assert_eq!(l7_pro.clamp_game_mode("5.12.2.1", 0), 1);
+        assert_eq!(l7_pro.max_game_mode(""), 2);
+
+        assert!(l7_pro.supports_three_game_modes("5.12.4.4"));
+        assert!(l7_pro.supports_three_game_modes("5.12.5.0"));
+        assert_eq!(l7_pro.max_game_mode("5.12.4.4"), 3);
+        assert_eq!(l7_pro.clamp_game_mode("5.12.4.4", 3), 3);
+
+        let k7_ultra = model_spec(0x4150, "MCHOSE K7 Ultra");
+        assert!(k7_ultra.supports_three_game_modes("1.0.0.0"));
+        assert_eq!(k7_ultra.max_game_mode(""), 3);
     }
 }

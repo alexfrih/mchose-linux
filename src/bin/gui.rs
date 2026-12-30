@@ -93,6 +93,7 @@ struct Snapshot {
     motion_sync: bool,
     lod: u8,
     game_mode: u8,
+    max_game_mode: u8,
     rotate_deg: i8,
     buttons: [ButtonBinding; BUTTON_COUNT],
     preset: Option<String>,
@@ -135,6 +136,7 @@ impl Default for Snapshot {
             motion_sync: false,
             lod: 0,
             game_mode: 1,
+            max_game_mode: 3,
             rotate_deg: 0,
             buttons: [
                 ButtonBinding::Default,
@@ -250,7 +252,9 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context) {
                         Cmd::Preset(name) => {
                             let p = preset::get(name)
                                 .ok_or_else(|| format!("no preset {name:?}"))?;
-                            preset::apply(dev, &p).map_err(str_err)?;
+                            let fw = proto::version_string(dev).unwrap_or_default();
+                            preset::apply_with_max_game_mode(dev, &p, spec.max_game_mode(&fw))
+                                .map_err(str_err)?;
                         }
                         Cmd::ProfileSwitch(slot) => {
                             proto::set_profile(dev, *slot).map_err(str_err)?;
@@ -358,7 +362,9 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context) {
                             .map_err(str_err)?;
                         }
                         Cmd::GameMode(mode) => {
-                            proto::set_game_mode(dev, *mode).map_err(str_err)?;
+                            let fw = proto::version_string(dev).unwrap_or_default();
+                            let clamped = spec.clamp_game_mode(&fw, *mode);
+                            proto::set_game_mode(dev, clamped).map_err(str_err)?;
                         }
                         Cmd::Rotate(deg) => {
                             proto::set_rotation(dev, *deg).map_err(str_err)?;
@@ -682,6 +688,7 @@ fn read_v3(m: &Mouse) -> Result<Snapshot, String> {
         motion_sync: full.common.motion_sync(),
         lod: full.lod_index,
         game_mode: full.common.game_mode(),
+        max_game_mode: 3,
         rotate_deg: full.common.rotate_val * 4,
         preset,
         dock: MagDock::open().ok().and_then(|d| d.read_state().ok()),
@@ -711,9 +718,11 @@ fn read_l7(m: &Mouse, id: &proto::Identity, spec: L7ModelSpec) -> Result<Snapsho
         sleep_min: c.sleep_minutes(),
         game_mode,
     };
+    let firmware = proto::version_string(dev).unwrap_or_default();
+    let max_game_mode = spec.max_game_mode(&firmware);
     let preset = preset::all()
         .into_iter()
-        .find(|(_, p)| *p == live)
+        .find(|(_, p)| p.matches_live(&live, max_game_mode))
         .map(|(n, _)| n);
     let receiver_fw = if id.connect_mode == 1 {
         proto::receiver_version_string(dev).unwrap_or_default()
@@ -737,7 +746,7 @@ fn read_l7(m: &Mouse, id: &proto::Identity, spec: L7ModelSpec) -> Result<Snapsho
         lod_labels: spec.lod.labels(),
         model: spec.name.into(),
         usb_id: format!("{:04x}:{:04x} (internal {:04x}:{:04x})", m.vid, m.pid, id.vid, id.pid),
-        firmware: proto::version_string(dev).unwrap_or_default(),
+        firmware,
         receiver_fw,
         link: match id.connect_mode {
             0 => "wired",
@@ -765,6 +774,7 @@ fn read_l7(m: &Mouse, id: &proto::Identity, spec: L7ModelSpec) -> Result<Snapsho
         motion_sync,
         lod: lod_index,
         game_mode,
+        max_game_mode,
         rotate_deg: c.rotate_deg(),
         buttons: btns,
         preset,
@@ -1639,11 +1649,15 @@ impl App {
         if !is_g3 {
             section(ui, "Performance mode");
             card(ui, |ui| {
-                let modes = [(1u8, "Performance"), (2, "Esports"), (3, "Extreme")];
+                let modes: &[(u8, &str)] = if self.state.max_game_mode < 3 {
+                    &[(1, "Performance"), (2, "Esports")]
+                } else {
+                    &[(1, "Performance"), (2, "Esports"), (3, "Extreme")]
+                };
                 let mw = share(ui, modes.len());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = GAP;
-                    for (m, label) in modes {
+                    for &(m, label) in modes {
                         if chip(ui, label, self.state.game_mode == m, mw).clicked()
                             && self.state.game_mode != m
                         {

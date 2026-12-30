@@ -254,6 +254,17 @@ fn run(args: &[String]) -> R {
         "game-mode" => {
             let raw = args.get(1).ok_or("usage: mchose game-mode <1|2|3|performance|esports|extreme>")?;
             let mode = proto::parse_game_mode(raw)?;
+            let fw = proto::version_string(dev).unwrap_or_default();
+            let max_gm = spec.max_game_mode(&fw);
+            if mode > max_gm {
+                let min_fw = spec.min_three_mode_fw.unwrap_or("newer");
+                return Err(format!(
+                    "{} firmware {} supports game modes 1 (performance) and 2 (esports); mode 3 (extreme) requires firmware >= {}",
+                    spec.name,
+                    if fw.is_empty() { "unknown" } else { fw.as_str() },
+                    min_fw
+                ));
+            }
             backup_once(dev)?;
             proto::set_game_mode(dev, mode).map_err(io)?;
             println!("game mode {} ({})", mode, proto::game_mode_name(mode));
@@ -295,7 +306,7 @@ fn run(args: &[String]) -> R {
         "backup" => backup(dev, args.get(1).map(PathBuf::from)),
         "restore" => restore(dev, args.get(1).ok_or("usage: mchose restore <file>")?),
         "preset" => match args.get(1).map(String::as_str) {
-            None => list_presets(dev),
+            None => list_presets(dev, spec),
             Some("save") => {
                 let name = args.get(2).ok_or("usage: mchose preset save <name>")?;
                 let now = preset::current(dev).map_err(io)?;
@@ -306,8 +317,10 @@ fn run(args: &[String]) -> R {
             Some(name) => {
                 let p = preset::get(name)
                     .ok_or_else(|| format!("no preset {name:?}. Try: mchose preset"))?;
+                let fw = proto::version_string(dev).unwrap_or_default();
+                let max_gm = spec.max_game_mode(&fw);
                 backup_once(dev)?;
-                preset::apply(dev, &p).map_err(io)?;
+                preset::apply_with_max_game_mode(dev, &p, max_gm).map_err(io)?;
                 println!("{name}");
                 describe(&p, "  ");
                 Ok(())
@@ -1076,7 +1089,8 @@ fn run_profile(dev: &HidRaw, spec: L7ModelSpec, args: &[String], slot_opt: Optio
             if !local.is_empty() {
                 println!("\nlocal profiles ({}):", profile::profiles_dir().display());
                 for p in local {
-                    println!("    {}  ({} dpi stage {}, {} Hz)", p.name, p.dpi_x[p.active_stage as usize], p.active_stage, p.wireless_rate_hz);
+                    let stage = (p.active_stage as usize).min(DPI_STAGES - 1);
+                    println!("    {}  ({} dpi stage {}, {} Hz)", p.name, p.dpi_x[stage], stage, p.wireless_rate_hz);
                 }
             }
             Ok(())
@@ -1196,10 +1210,12 @@ fn restore(dev: &HidRaw, from: &str) -> R {
 
 // ----------------------------------------------------------------- presets
 
-fn list_presets(dev: &HidRaw) -> R {
+fn list_presets(dev: &HidRaw, spec: L7ModelSpec) -> R {
+    let fw = proto::version_string(dev).unwrap_or_default();
+    let max_gm = spec.max_game_mode(&fw);
     let now = preset::current(dev).ok();
     for (name, p) in preset::all() {
-        let live = now.as_ref() == Some(&p);
+        let live = now.as_ref().is_some_and(|n| p.matches_live(n, max_gm));
         println!("{} {name}", if live { "*" } else { " " });
         describe(&p, "    ");
         println!();
@@ -1207,7 +1223,10 @@ fn list_presets(dev: &HidRaw) -> R {
     if now.is_none() {
         return Ok(());
     }
-    if !preset::all().values().any(|p| now.as_ref() == Some(p)) {
+    if !preset::all()
+        .values()
+        .any(|p| now.as_ref().is_some_and(|n| p.matches_live(n, max_gm)))
+    {
         println!("  the mouse is on none of these. `mchose preset save <name>` keeps it.");
     }
     Ok(())

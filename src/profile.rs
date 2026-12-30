@@ -37,6 +37,18 @@ pub struct LocalProfile {
     pub macros: BTreeMap<String, Macro>,
 }
 
+impl LocalProfile {
+    /// Clamp untrusted/imported JSON fields to safe hardware ranges.
+    pub fn sanitize(&mut self) {
+        self.enabled_stages = self.enabled_stages.clamp(1, DPI_STAGES as u8);
+        self.active_stage = self.active_stage.min(self.enabled_stages - 1);
+        self.rotate_deg = self.rotate_deg.clamp(-30, 30);
+        self.debounce_ms = self.debounce_ms.min(30);
+        self.sleep_min = self.sleep_min.min(100);
+        self.game_mode = self.game_mode.clamp(1, 3);
+    }
+}
+
 pub fn capture_from_mouse(
     dev: &HidRaw,
     spec: L7ModelSpec,
@@ -105,13 +117,17 @@ pub fn apply_to_onboard(
     proto::set_report_rate(dev, wired_idx, wireless_idx)?;
     sleep(Duration::from_millis(60));
 
+    let fw = proto::version_string(dev).unwrap_or_default();
+    let lod_wire = spec.lod.normalize_wire(p.lod_wire);
+    let game_mode = spec.clamp_game_mode(&fw, p.game_mode);
+
     proto::set_sensor_settings(
         dev,
-        p.lod_wire,
+        lod_wire,
         Some(p.ripple),
         Some(p.angle_snap),
         Some(p.motion_sync),
-        Some(p.game_mode.clamp(1, 3)),
+        Some(game_mode),
         Some(p.rotate_deg),
     )?;
 
@@ -256,9 +272,16 @@ pub fn export_file(p: &LocalProfile, to: &Path) -> io::Result<()> {
     fs::write(to, json)
 }
 
+pub fn parse_profile_json(text: &str) -> io::Result<LocalProfile> {
+    let mut prof: LocalProfile =
+        serde_json::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    prof.sanitize();
+    Ok(prof)
+}
+
 pub fn import_file(from: &Path) -> io::Result<LocalProfile> {
     let text = fs::read_to_string(from)?;
-    serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    parse_profile_json(&text)
 }
 
 #[cfg(test)]
@@ -310,5 +333,43 @@ mod tests {
         let json = serde_json::to_string(&p).unwrap();
         let back: LocalProfile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, p);
+    }
+
+    #[test]
+    fn import_sanitizes_out_of_range_fields() {
+        let base = LocalProfile {
+            name: "bad".into(),
+            model: "MCHOSE K7 Ultra".into(),
+            dpi_x: [400, 800, 1600, 3200, 6400, 26000],
+            dpi_y: [400, 800, 1600, 3200, 6400, 26000],
+            enabled_stages: 0,
+            active_stage: 99,
+            wired_rate_hz: 1000,
+            wireless_rate_hz: 1000,
+            lod_wire: 0,
+            game_mode: 0,
+            ripple: false,
+            angle_snap: false,
+            motion_sync: false,
+            rotate_deg: 120,
+            debounce_ms: 99,
+            sleep_min: 250,
+            buttons: [
+                ButtonBinding::Default,
+                ButtonBinding::Default,
+                ButtonBinding::Default,
+                ButtonBinding::Default,
+                ButtonBinding::Default,
+            ],
+            macros: BTreeMap::new(),
+        };
+        let raw = serde_json::to_string(&base).unwrap();
+        let p = parse_profile_json(&raw).unwrap();
+        assert_eq!(p.enabled_stages, 1);
+        assert_eq!(p.active_stage, 0);
+        assert_eq!(p.game_mode, 1);
+        assert_eq!(p.rotate_deg, 30);
+        assert_eq!(p.debounce_ms, 30);
+        assert_eq!(p.sleep_min, 100);
     }
 }
