@@ -43,18 +43,24 @@ receiver 5.7.6.0) with **MCHOSE MagDock** (`3837:1012`, firmware 0004). Other
 models use the same frame and should work; if yours does not, open an issue
 with the output of `mchose devices` and `mchose log`.
 
-**The G3 family** (G3 V2 `3837:418c` / `3837:4245` dongle, G3 V2 Pro, G3 A,
-A7e) speaks a second protocol: 64-byte frames on the interrupt pipes instead
-of feature reports. G3-family support covers info, show, dpi, stage, rate
-(125/250/500/1000), debounce, sleep, lod, angle-snap (the vendor UI's "line
-correction"), backup/restore, presets and raw; profiles, game mode, motion sync
-and ripple are refused with a clear error in the CLI and hidden in the GUI.
+**The G3 family** (G3 V2 `3837:418c` / `3837:4245` dongle, G3 V2 Pro, G3 A
+`a8a5:2255` wired, A7e) speaks a second protocol: 64-byte frames on the
+interrupt pipes instead of feature reports. G3-family support covers info,
+show, dpi, stage, rate (125/250/500/1000), debounce, sleep, lod, angle-snap
+(the vendor UI's "line correction"), backup/restore, presets and raw, plus
+button remapping (mouse, keyboard/hotkeys, media, brightness, DPI actions,
+disable, macros) and macro upload/binding on the G3 A through the CLI and the
+GUI's **Buttons** tab. Profiles, game mode, motion sync and ripple are refused
+with a clear error in the CLI and hidden in the GUI.
 
 G3-family support was developed and verified on a **MCHOSE G3 V2** (wired
-firmware 2.3.5, dongle 2.7.3). When the mouse and its dongle are both plugged
-in, the wired node is the one to trust: the dongle keeps a private config cache
-and writes to it do not reach the mouse, so the tool refuses them and points at
-the wired node.
+firmware 2.3.5, dongle 2.7.3) and a **MCHOSE G3 A** (wired `a8a5:2255`,
+firmware 2.2.8). On the G3 A, button remapping was verified by live write and
+key-table read-back, and macro upload/binding by live binding read-back;
+physical macro playback was not separately measured. When the mouse and its
+dongle are both plugged in, the wired node is the one to trust: the dongle
+keeps a private config cache and writes to it do not reach the mouse, so the
+tool refuses them and points at the wired node.
 
 **The V3 family** (**A7 V3**, **A7 V3 Pro**, **A7 V3 Pro+**, **A7 V3 Ultra+**,
 **K7 V2 Pro+**, **K7 V2 Ultra+**, **A5 V3 Pro**, **A5 V3 Ultra+**, **K5 Pro**,
@@ -173,7 +179,9 @@ systemctl --user enable --now mchose-battery-led.timer
 `mchose-gui`, or **Mouse** in your application launcher, is the same thing in one
 window with an onboard profile switcher and five tabs (**Buttons**, **DPI**,
 **Lighting**, **Performance**, and **Other**; tabs without hardware support
-are hidden automatically on G3/V3 devices or when no RGB dock is connected).
+are hidden automatically on V3 devices, the G3 **Buttons** tab exposes the
+five button slots (the left click stays fixed) and the local macro editor,
+and lighting is hidden when no RGB dock is connected).
 Everything applies as you touch it and the mouse is read back afterwards, so
 what is on screen is what the mouse holds, never what was asked for.
 

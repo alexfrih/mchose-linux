@@ -219,13 +219,14 @@ Verified live on `/dev/hidraw16` (FW `0004`).
 
 # The G3 family
 
-G3 V2, G3 V2 Pro, G3 A, A7e and siblings enumerate under the same vendor
-`0x3837` and carry the same `0xFF01` vendor collection, but M HUB does not
-drive them with the feature-report protocol above: it loads a separate app
-(`mchose.com.cn/gmouse`) and speaks 64-byte frames on the interrupt pipes.
-Recovered from that bundle and verified byte by byte against a wired
-**MCHOSE G3 V2** (`3837:418c`, firmware 2.3.5) and its dongle (`3837:4245`,
-firmware 2.7.3) on 2026-10-31.
+G3 V2, G3 V2 Pro, G3 A, A7e and siblings carry the same `0xFF01` vendor
+collection, but M HUB does not drive them with the feature-report protocol
+above: it loads a separate app (`mchose.com.cn/gmouse`) and speaks 64-byte
+frames on the interrupt pipes. Most models (and the G3 A's dongle) enumerate
+under vendor `0x3837`; the wired G3 A uses `0xA8A5:0x2255`. Recovered from that
+bundle and verified byte by byte against a wired **MCHOSE G3 V2**
+(`3837:418c`, firmware 2.3.5), its dongle (`3837:4245`, firmware 2.7.3), and a
+wired **MCHOSE G3 A** (`a8a5:2255`, firmware 2.2.8).
 
 ## Interface
 
@@ -255,9 +256,9 @@ three tries is generous.
 | Cmd | Use | Request args |
 |---|---|---|
 | `0x03` | firmware version | — |
-| `0x08` / `0x09` | button remap read / write | `A5 0B 20 01 01 01 00 00` |
+| `0x08` / `0x09` | button remap read / write | read: `A5 0B 20 00 00 00 00 00`; write: see below |
 | `0x0E` / `0x0F` | config read / write | read: `A5 0B 30 01 01 01 00 00` |
-| `0x0D` / `0x10` / `0x0C` | macro write chunk / end / read | — |
+| `0x0D` / `0x10` / `0x0C` | macro write chunk / end / read | write: see below |
 | `0x30` | battery: payload `[8]` = percent, `[9]` = charging | `A5 0B 2E 01 01 01 00 00` |
 | `0xED` | link: payload `[8]` = 1 when the mouse is online | — |
 
@@ -290,6 +291,71 @@ back every field.
 Write header is `55 0F AE 0A 30 01 01 01 00 00` (the read's is
 `55 0E A5 0B 30 01 01 01 00 00`); the fields follow from `[10]` on a zeroed
 frame. The device clamps the active stage to the enabled count on write.
+
+## Button remap (cmd `0x08` read / `0x09` write)
+
+Read request args are `A5 0B 20 00 00 00 00 00`. The 64-byte reply has the
+following layout (verified on G3 A firmware 2.2.8; the vendor driver assumes
+the same offsets):
+
+| Bytes | Meaning |
+|---|---|
+| `[0..3]` | `AA 08 A5` |
+| `[3]` | status / echo byte (varies) |
+| `[4..8]` | `20 00 00 00` |
+| `[8..28]` | five 4-byte key records: **Left, Right, Middle, Back, Forward** |
+| `[28..40]` | extra records: `21 55 00 00 21 38 01 00 21 38 FF 00` (DPI key, wheel up, wheel down; the last code may read back as `00`) |
+| `[40..64]` | zero padding |
+
+The write request args are the 6-byte header `A5 22 20 00 00 00`, the five
+4-byte records in the same order, and the same twelve extra bytes
+`21 55 00 00 21 38 01 00 21 38 FF 00`, zero-padded to 64 bytes. In other
+words, on the wire both directions place the five records at **offset 8**;
+the write header is `55 09 A5 22 20 00 00 00`. Always write all five records
+together — a frame shifted by two bytes can still look like a plausible table
+on read-back while silently disabling the right button and wheel.
+
+A 4-byte record is `[type, code1, code2, code3]`:
+
+| Type | Meaning | Fields |
+|---|---|---|
+| `0x20` | mouse button | `code1`: Left `1`, Right `2`, Middle `4`, Back `8`, Forward `16`; `code1 = 0` disables the button |
+| `0x21` | mouse extra | `21 38 01 00` wheel up, `21 38 FF 00` wheel down, `21 55 00 00` dedicated DPI key |
+| `0x10` | keyboard / hotkey | `code1`: modifier mask (Ctrl `1`, Shift `2`, Alt `4`, Win `8`); `code2`: HID usage |
+| `0x30` | media / system | `code1`: consumer usage — play/pause `CD`, mute `E2`, stop `B7`, prev `B6`, next `B5`, volume up `E9`, down `EA`, brightness `6F`/`70`; `code2`: page for browser/system keys |
+| `0xF0` | DPI action | `F0 01 01 00` DPI+, `F0 01 02 00` DPI-, `F0 01 03 00` DPI switch |
+| `0x70` | macro | `[70, index, 00, mode]`: mode `0` once, `2` while held, `4` until pressed again, `3` until any key |
+
+The vendor UI refuses to remap the left button; this tool does the same.
+Uninitialised flash answers all-`FF` in the record area and is treated as the
+factory table.
+
+## Macros (cmd `0x0D` chunks / `0x10` finish)
+
+The vendor app uploads its whole macro library as one buffer: a 64-byte
+directory, four marker bytes `00 00 80 00`, then a stream of 4-byte actions.
+For macro index `t`, directory bytes `2*t..2*t+1` hold the little-endian offset
+of its action stream plus 68 (or `[64, 0]` when empty). Each action is
+`[delay_lo, delay_hi, descriptor, value]`: delay defaults to 2 ms; descriptor
+base kind is `1` for modifier codes (`>= 224`), `2` for keys, `3` for mouse
+buttons (`value` = button mask) and `4` for wheel (`value` = `01` up /
+`FF` down); bit 6 marks a press (key/mouse down or wheel), bit 7 marks the
+last action of the macro; a delay step folds into the previous action's delay
+(`ms`, or 10 ms when zero).
+
+The buffer is sent in 56-byte chunks with cmd `0x0D`:
+
+```
+55 0D 00 <checksum> <len> <addr_lo> <addr_hi> 00 <chunk...>
+```
+
+`addr` increments by 56 per chunk from the library base (`2048 * t` when a
+single macro is addressed at slot `t`), and `checksum` is the low byte of
+`len + addr_lo + addr_hi + 0 + chunk bytes`. After the last chunk send cmd
+`0x10` with `55 10 A5 22 00 00 00 05`. The vendor app reads macros with cmd
+`0x0C` on report ID 6, but the G3 A vendor collection declares no report IDs,
+so this tool verifies macro bindings through the key table rather than
+reading the macro body back.
 
 ## What the hardware taught us (G3)
 

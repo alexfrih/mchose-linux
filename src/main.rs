@@ -1331,6 +1331,8 @@ fn run_g3(
             Some("save") => Err("preset save is only implemented for the L7 family".into()),
             Some(name) => g3_preset_apply(m, name),
         },
+        "button" => g3_button(m, &args[1..]),
+        "macro" => g3_macro_online(m, &args[1..]),
         "raw" => g3_raw(m, &args[1..]),
         "profile" | "game-mode" | "motion-sync" | "ripple" => Err(format!(
             "{command} is an L7-family command; this model does not have it"
@@ -1352,7 +1354,7 @@ fn g3_info(m: &Mouse) -> R {
     println!("device      {:04x}:{:04x}  {}", m.vid, m.pid, m.name);
     println!("firmware    {version}");
     // The G3 V2's wired interface is pid 0x418c; anything else is a dongle.
-    if m.pid == 0x418c {
+    if g3::is_wired(m.vid, m.pid) {
         println!("link        wired");
     } else {
         let online = g3::online(&m.dev).map_err(io)?;
@@ -1393,6 +1395,17 @@ fn g3_show(m: &Mouse, raw_flag: bool) -> R {
     println!("highspeed   {}", onoff_str(c.highspeed));
     println!("rotate      {}°", c.angle);
     println!("lod         {} mm", c.lod);
+    let macros = buttons::list_macros();
+    if let Ok(bindings) = g3::read_bindings(m, &macros) {
+        println!("buttons");
+        for slot in ButtonSlot::ALL {
+            println!(
+                "  {:<8}  {}",
+                slot.cli_name(),
+                bindings[slot.index()].label_for(slot)
+            );
+        }
+    }
     if raw_flag {
         let raw = g3::read_raw(&m.dev).map_err(io)?;
         println!("\nraw config  {}", proto::hex(&raw));
@@ -1548,6 +1561,71 @@ fn g3_raw(m: &Mouse, args: &[String]) -> R {
         Err(e) => return Err(format!("no matching reply ({e})")),
     }
     Ok(())
+}
+
+fn g3_button(m: &Mouse, args: &[String]) -> R {
+    let macros = buttons::list_macros();
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "list" | "show" => {
+            let bindings = g3::read_bindings(m, &macros).map_err(io)?;
+            for slot in ButtonSlot::ALL {
+                println!(
+                    "{:<8}  {}",
+                    slot.cli_name(),
+                    bindings[slot.index()].label_for(slot)
+                );
+            }
+            Ok(())
+        }
+        "set" => {
+            let slot_str = args.get(1).ok_or("usage: mchose button set <slot> <action>")?;
+            let act_str = args.get(2).ok_or("usage: mchose button set <slot> <action>")?;
+            let slot = ButtonSlot::parse(slot_str)?;
+            let binding = ButtonBinding::parse_cli(act_str)?;
+            match &binding {
+                ButtonBinding::Macro(name) => {
+                    g3::bind_macro(m, slot, name).map_err(io)?;
+                    println!("{} -> macro {:?}", slot.cli_name(), name);
+                }
+                other => {
+                    g3::set_button(m, slot, other, &macros).map_err(io)?;
+                    println!("{} -> {}", slot.cli_name(), other.label_for(slot));
+                }
+            }
+            Ok(())
+        }
+        "reset" => match args.get(1).map(String::as_str).unwrap_or("all") {
+            "all" => {
+                g3::reset_all_buttons(m).map_err(io)?;
+                println!("all buttons reset to defaults");
+                Ok(())
+            }
+            slot_str => {
+                let slot = ButtonSlot::parse(slot_str)?;
+                g3::set_button(m, slot, &ButtonBinding::Default, &macros).map_err(io)?;
+                println!("{} reset to default", slot.cli_name());
+                Ok(())
+            }
+        },
+        other => Err(format!("unknown button subcommand {other:?} (list, set, reset)")),
+    }
+}
+
+fn g3_macro_online(m: &Mouse, args: &[String]) -> R {
+    match args.first().map(String::as_str) {
+        Some("bind") => {
+            let slot_str = args.get(1).ok_or("usage: mchose macro bind <slot> <name>")?;
+            let name = args.get(2).ok_or("usage: mchose macro bind <slot> <name>")?;
+            let slot = ButtonSlot::parse(slot_str)?;
+            g3::bind_macro(m, slot, name).map_err(io)?;
+            println!("bound macro {name:?} to {}", slot.cli_name());
+            Ok(())
+        }
+        Some("list" | "show" | "create" | "delete" | "export" | "import") => {
+            Err("macro library subcommands are handled before device access".into())
+        }
+        other => Err(format!("unknown macro subcommand {:?}", other.unwrap_or(""))),
+    }
 }
 
 // --------------------------------------------------------------- v3 family

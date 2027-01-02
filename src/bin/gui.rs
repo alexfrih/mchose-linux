@@ -462,6 +462,49 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context) {
                                 c.sensor & !1
                             };
                         })?,
+                        Cmd::ButtonSet(slot, binding) => {
+                            let macros = buttons::list_macros();
+                            match binding {
+                                ButtonBinding::Macro(name) => {
+                                    g3::bind_macro(&m, *slot, name).map_err(str_err)?;
+                                    status = Some(format!("Bound {name:?} to {}", slot.label()));
+                                }
+                                other => {
+                                    g3::set_button(&m, *slot, other, &macros).map_err(str_err)?;
+                                    status = Some(format!(
+                                        "{} set to {}",
+                                        slot.label(),
+                                        other.label_for(*slot)
+                                    ));
+                                }
+                            }
+                        }
+                        Cmd::ButtonResetAll => {
+                            g3::reset_all_buttons(&m).map_err(str_err)?;
+                            status = Some("Buttons restored to defaults".into());
+                        }
+                        Cmd::MacroSave(mac) => {
+                            buttons::save_macro(mac).map_err(str_err)?;
+                            status = Some(format!("Saved macro {:?}", mac.name));
+                        }
+                        Cmd::MacroDelete(name) => {
+                            buttons::delete_macro(name).map_err(str_err)?;
+                            status = Some(format!("Deleted macro {name:?}"));
+                        }
+                        Cmd::MacroBind(slot, name) => {
+                            g3::bind_macro(&m, *slot, name).map_err(str_err)?;
+                            status = Some(format!("Bound {name:?} to {}", slot.label()));
+                        }
+                        Cmd::MacroExport(name, path) => {
+                            let mac = buttons::load_macro(name).map_err(str_err)?;
+                            buttons::export_macro(&mac, path).map_err(str_err)?;
+                            status = Some(format!("Exported macro to {}", path.display()));
+                        }
+                        Cmd::MacroImport(path) => {
+                            let mac = buttons::import_macro(path).map_err(str_err)?;
+                            buttons::save_macro(&mac).map_err(str_err)?;
+                            status = Some(format!("Imported macro {:?}", mac.name));
+                        }
                         _ => {}
                     }
                     read_g3(&m)
@@ -589,12 +632,20 @@ fn read_g3(m: &Mouse) -> Result<Snapshot, String> {
                 .into(),
         );
     }
-    let wired = m.pid == 0x418c;
+    let wired = g3::is_wired(m.vid, m.pid);
     let (battery, charging) = g3::battery(&m.dev).unwrap_or((0, false));
     let preset = preset::all()
         .into_iter()
         .find(|(_, p)| c.matches_preset(p))
         .map(|(n, _)| n);
+    let local_macros = buttons::list_macros();
+    let buttons = match g3::read_bindings(m, &local_macros) {
+        Ok(b) => b,
+        Err(e) => {
+            logln!("gui: could not read G3 button table: {e}");
+            std::array::from_fn(|_| ButtonBinding::Default)
+        }
+    };
     Ok(Snapshot {
         present: true,
         family: Family::G3,
@@ -619,6 +670,8 @@ fn read_g3(m: &Mouse) -> Result<Snapshot, String> {
         angle_snap: c.sensor & 1 != 0,
         lod: if c.lod == 2 { 1 } else { 0 },
         preset,
+        buttons,
+        local_macros,
         dock: MagDock::open().ok().and_then(|d| d.read_state().ok()),
         ..Default::default()
     })
@@ -1018,7 +1071,7 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let mut tabs = Vec::new();
-        if self.state.family == Family::L7 {
+        if matches!(self.state.family, Family::L7 | Family::G3) {
             tabs.push((Tab::Buttons, "Buttons"));
         }
         tabs.push((Tab::Dpi, "DPI"));
@@ -1045,13 +1098,19 @@ impl App {
     // --------------------------------------------------------- Tab: Buttons
 
     fn buttons_tab(&mut self, ui: &mut egui::Ui) {
+        let is_g3 = self.state.family == Family::G3;
+        if is_g3 && self.selected_slot == ButtonSlot::Left {
+            self.selected_slot = ButtonSlot::Back;
+        }
         section(ui, "Mouse buttons");
         card(ui, |ui| {
             for slot in ButtonSlot::ALL {
                 let binding = self.state.buttons[slot.index()].clone();
                 let selected = self.selected_slot == slot;
                 ui.horizontal(|ui| {
-                    if chip(ui, slot.label(), selected, 96.0).clicked() {
+                    if chip(ui, slot.label(), selected, 96.0).clicked()
+                        && !(is_g3 && slot == ButtonSlot::Left)
+                    {
                         self.selected_slot = slot;
                     }
                     ui.label(
@@ -1059,12 +1118,21 @@ impl App {
                             .color(if selected { HOT } else { TEXT })
                             .size(13.0),
                     );
+                    if is_g3 && slot == ButtonSlot::Left {
+                        ui.label(RichText::new("Fixed").color(MUTED).size(11.0));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if chip(ui, "Disable", binding == ButtonBinding::Disabled, 62.0).clicked() {
-                            self.send(Cmd::ButtonSet(slot, ButtonBinding::Disabled));
-                        }
-                        if chip(ui, "Reset", binding == ButtonBinding::Default, 54.0).clicked() {
-                            self.send(Cmd::ButtonSet(slot, ButtonBinding::Default));
+                        if !(is_g3 && slot == ButtonSlot::Left) {
+                            if chip(ui, "Disable", binding == ButtonBinding::Disabled, 62.0)
+                                .clicked()
+                            {
+                                self.send(Cmd::ButtonSet(slot, ButtonBinding::Disabled));
+                            }
+                            if chip(ui, "Reset", binding == ButtonBinding::Default, 54.0)
+                                .clicked()
+                            {
+                                self.send(Cmd::ButtonSet(slot, ButtonBinding::Default));
+                            }
                         }
                     });
                 });
@@ -1078,16 +1146,21 @@ impl App {
         ui.add_space(8.0);
         section(ui, &format!("Assign to {}", self.selected_slot.label()));
         card(ui, |ui| {
-            let cats = [
+            let mut cats = vec![
                 (BtnCat::Mouse, "Mouse"),
                 (BtnCat::Dpi, "DPI"),
                 (BtnCat::Keyboard, "Keys"),
                 (BtnCat::Hotkeys, "Hotkeys"),
                 (BtnCat::Media, "Media"),
                 (BtnCat::System, "System"),
-                (BtnCat::Profiles, "Profiles"),
                 (BtnCat::Macros, "Macros"),
             ];
+            if !is_g3 {
+                cats.insert(6, (BtnCat::Profiles, "Profiles"));
+            }
+            if is_g3 && self.btn_cat == BtnCat::Profiles {
+                self.btn_cat = BtnCat::Mouse;
+            }
             let w = share(ui, 4);
             egui::Grid::new("btn_cats")
                 .spacing(Vec2::new(GAP, GAP))
