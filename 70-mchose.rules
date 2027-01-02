@@ -3,3 +3,4 @@
 # driver and the mchose CLI fail silently.
 KERNEL=="hidraw*", ATTRS{idVendor}=="5253", MODE="0660", GROUP="input", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="3837", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="a8a5", MODE="0660", GROUP="input", TAG+="uaccess"

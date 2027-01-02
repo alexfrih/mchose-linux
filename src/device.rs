@@ -1,7 +1,8 @@
 //! Node discovery and probing.
 //!
-//! Three protocol families show up under the MCHOSE vendor IDs (0x5253 and
-//! 0x3837) on vendor collection 0xFF01:
+//! Three protocol families show up under the MCHOSE vendor IDs (0x5253,
+//! 0x3837 and 0xA8A5, the latter used by the G3 A wired interface) on vendor
+//! collection 0xFF01:
 //! - L7: feature reports 0x11 / 0x12 with inverted payloads
 //! - G3: unnumbered 64-byte interrupt IN/OUT reports (`55 <cmd>` / `AA <cmd>`)
 //! - V3: 64-byte interrupt IN/OUT reports on report ID 0x4D with XOR checksum
@@ -15,7 +16,7 @@ use std::io;
 use std::path::Path;
 
 /// Vendor IDs we have seen MCHOSE mice use.
-pub const VENDORS: [u16; 2] = [0x5253, 0x3837];
+pub const VENDORS: [u16; 3] = [0x5253, 0x3837, 0xA8A5];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Family {
